@@ -80,8 +80,26 @@ def make_avatar_output_key(job_id: int) -> str:
 
 
 def make_final_video_key(job_id: int) -> str:
-    """e.g. outputs/99/final_ad.mp4 — Shotstack assembled video"""
+    """e.g. outputs/99/final_ad.mp4 — Shotstack assembled video.
+
+    LEGACY: outputs/* is publicly readable via the bucket policy. New videos use
+    make_private_final_video_key() instead; old jobs keep these keys and are still
+    re-signed on read. Kept for reference / any legacy caller.
+    """
     return f"outputs/{job_id}/final_ad.mp4"
+
+
+def make_private_final_video_key() -> str:
+    """e.g. videos/3f9c…e21/final_ad.mp4 — private, unguessable final video.
+
+    The `videos/` prefix is NOT covered by any public bucket-policy statement
+    (only outputs/*, test/*, public/* are public) and the bucket is
+    BucketOwnerEnforced (ACLs disabled), so objects here are private — reachable
+    only via a presigned URL. The uuid4 hex is decoupled from job_id so the key
+    isn't guessable from a job id. A 90-day S3 lifecycle (prefix `videos/`)
+    deletes these objects; see scripts/apply_video_lifecycle.py.
+    """
+    return f"videos/{uuid.uuid4().hex}/final_ad.mp4"
 
 
 def make_outro_key(user_id: int, timestamp: int, ext: str) -> str:

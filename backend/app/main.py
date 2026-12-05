@@ -42,7 +42,8 @@ from app.models.dealer_platform_domain import DealerPlatformDomain  # noqa — e
 from app.models.blocked_photo_host import BlockedPhotoHost  # noqa — ensures table is created
 from app.models.saved_script import SavedScript  # noqa — ensures table is created
 from app.models.photo_classification_cache import PhotoClassificationCache  # noqa — ensures table is created
-from app.api.routes import auth, jobs, uploads, photos, listings, billing, outros, inventory
+from app.models.video_share import VideoShare, VideoShareEvent  # noqa — ensures tables are created
+from app.api.routes import auth, jobs, uploads, photos, listings, billing, outros, inventory, shares, share_page
 from app.api.routes.dealer_configs import router as dealer_configs_router
 from app.api.routes.saved_scripts import router as saved_scripts_router
 from app.api.routes.admin import router as admin_router
@@ -60,6 +61,8 @@ app.include_router(dealer_configs_router, prefix="/api/v1")
 app.include_router(saved_scripts_router,  prefix="/api/v1")
 app.include_router(admin_router,          prefix="/api/v1")
 app.include_router(manager_router,        prefix="/api/v1")
+app.include_router(shares.router,         prefix="/api/v1")  # /api/v1/shares/*
+app.include_router(share_page.router)                        # public /v/* at root (no auth)
 
 @app.get("/health", tags=["infra"])
 async def health():

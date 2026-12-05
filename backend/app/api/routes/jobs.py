@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import json
-from datetime import datetime, timezone
-from typing import Annotated
+from datetime import datetime, timedelta, timezone
+from typing import Annotated, Optional
 
 import httpx
 
@@ -33,7 +33,7 @@ from app.services.s3 import (
     upload_bytes,
     delete_prefix,
     make_audio_output_key,
-    make_final_video_key,
+    make_private_final_video_key,
     create_presigned_download_url,
     get_audio_duration,
 )
@@ -483,7 +483,9 @@ async def _run_pipeline(job_id: int, user_id: int):
                 if fallback_url:
                     # Webhook didn't fire (dev, or missed) — fallback polling got the URL
                     final_bytes = await download_render(fallback_url)
-                    final_key = make_final_video_key(job_id)
+                    # Private, unguessable key (videos/<uuid>/...); not publicly
+                    # readable — the client always gets a freshly presigned URL on read.
+                    final_key = make_private_final_video_key()
                     # Run the synchronous boto3 upload in a thread so the multi-MB
                     # PUT doesn't block the event loop (bug #49). On the single-worker
                     # dev server that freeze stalled every concurrent request — incl.
@@ -660,7 +662,8 @@ async def _process_shotstack_webhook(payload: dict):
             return
         try:
             final_bytes   = await download_render(video_url)
-            final_key     = make_final_video_key(job.id)
+            # Private, unguessable key (videos/<uuid>/...) — see fallback path above.
+            final_key     = make_private_final_video_key()
             # Upload off the event loop (bug #49) so the PUT doesn't block other requests.
             await asyncio.to_thread(upload_bytes, final_bytes, final_key, "video/mp4")
             presigned_url = create_presigned_download_url(final_key, expires_in=604800)
@@ -832,6 +835,56 @@ async def create_job(
     return job
 
 
+# ── Final-video URL freshness + expiry ────────────────────────
+# New videos live under a private `videos/<uuid>/` key and are deleted by an S3
+# lifecycle 90 days after creation (scripts/apply_video_lifecycle.py).
+VIDEO_RETENTION_DAYS = 90
+
+
+def _to_job_read(job: Job) -> JobRead:
+    """Serialize a Job for the API, re-signing the final video fresh at request
+    time and flagging expiry.
+
+    Fresh-signing: `final_video_url` is stored signed at upload (7-day expiry), so
+    a stored URL returns S3's "Request has expired" XML after 7 days (the old
+    View-Ad bug, and stale FB-upload URLs). We re-sign from `final_video_s3_key`
+    on every read so the client always gets a valid 7-day URL. Works for both the
+    new private `videos/<uuid>/` keys and legacy public `outputs/<job_id>/` keys.
+    `generate_presigned_url` is a local HMAC computation (no network I/O), so it's
+    safe to call inline without asyncio.to_thread (bug #49 is about network calls).
+
+    Expiry: rather than HEAD S3 on every (hot) list poll, we compute expiry cheaply
+    from `completed_at` + 90 days — both completion paths set `completed_at`. Past
+    that window the object has been (or will imminently be) deleted by the
+    lifecycle, so we return `final_video_url=None` and `video_expired=True`.
+    """
+    jr = JobRead.model_validate(job, from_attributes=True)
+    jr.video_expired = False
+
+    key = job.final_video_s3_key
+    if not key:
+        # Not-yet-complete, photos-only, or a legacy row with no stored key:
+        # leave whatever URL exists (may be None); don't claim expiry.
+        return jr
+
+    completed = job.completed_at
+    if completed is not None:
+        # Strip tzinfo before date math — prod timestamptz columns read back aware,
+        # dev reads naive (bug #54).
+        age = datetime.utcnow() - completed.replace(tzinfo=None)
+        if age > timedelta(days=VIDEO_RETENTION_DAYS):
+            jr.final_video_url = None
+            jr.video_expired = True
+            return jr
+
+    # Within the retention window (or completed_at not yet set) → sign fresh.
+    try:
+        jr.final_video_url = create_presigned_download_url(key, expires_in=604800)
+    except Exception as e:  # never let a signing hiccup drop the whole response
+        print(f"[jobs] presign failed for job {job.id}: {e}")
+    return jr
+
+
 # ── Get single job ────────────────────────────────────────────
 @router.get("/{job_id}", response_model=JobRead)
 async def get_job(
@@ -845,7 +898,7 @@ async def get_job(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found.")
     if job.user_id != current_user.id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied.")
-    return job
+    return _to_job_read(job)
 
 
 # ── List jobs ─────────────────────────────────────────────────
@@ -864,4 +917,4 @@ async def list_jobs(
         .limit(limit)
         .offset(offset)
     )
-    return result.all()
+    return [_to_job_read(job) for job in result.all()]

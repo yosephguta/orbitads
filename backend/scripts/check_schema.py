@@ -54,6 +54,7 @@ from app.models.partial_lead import PartialLead  # noqa
 from app.models.photo_classification_cache import PhotoClassificationCache  # noqa
 from app.models.saved_script import SavedScript  # noqa
 from app.models.user import User  # noqa
+from app.models.video_share import VideoShare, VideoShareEvent  # noqa
 
 # SQLAlchemy type name → acceptable PostgreSQL information_schema data_type values.
 # A DB type NOT in the acceptable set emits WARN (never FAIL — type mismatches

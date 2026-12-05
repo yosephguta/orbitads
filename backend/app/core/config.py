@@ -65,6 +65,13 @@ class Settings(BaseSettings):
     # ── Email (Resend) ────────────────────────────────────────────
     resend_api_key: str = ""
 
+    # ── Video share links (step 3) ────────────────────────────────
+    # Base URL for customer share links: {share_base_url}/v/<token>.
+    # Prod: https://dealersorbit.com (Netlify proxies /v/* → the backend).
+    # Dev: set SHARE_BASE_URL=http://localhost:8000 in .env (the backend serves /v
+    # directly — there's no Netlify locally).
+    share_base_url: str = "https://dealersorbit.com"
+
     # ── Failure-rate alerting (Part 3) ────────────────────────────
     # Fraction of generations that may fail in the trailing window before an
     # alert fires. Overridable via env ALERT_FAILURE_RATE_THRESHOLD.

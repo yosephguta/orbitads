@@ -93,6 +93,9 @@ class JobRead(SQLModel):
     vehicle_data: Optional[str]
     generated_script: Optional[str]
     final_video_url: Optional[str]
+    # Additive (step 3): true when the final video has been deleted by the 90-day
+    # S3 lifecycle, so final_video_url is null. Old extensions ignore it.
+    video_expired: bool = False
     error_message: Optional[str]
     language: Optional[str]
     video_orientation: Optional[str]
