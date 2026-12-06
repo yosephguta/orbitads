@@ -407,6 +407,11 @@ async def _build_me_response(
     ent = await resolve_entitlement(user, session)
     eff_status, eff_plan, ent_source = ent["status"], ent["plan"], ent["source"]
 
+    # Practice add-on access (step 4) — additive object; everything else is byte-
+    # identical. Shared by GET + PATCH via this builder (housekeeping rule).
+    from app.services.practice_access import resolve_practice_access
+    practice = await resolve_practice_access(user, session)
+
     if ent_source == "dealership":
         pass  # inherited active — not blocked
     elif ent_source == "dealership_inactive":
@@ -449,6 +454,7 @@ async def _build_me_response(
         "subscription_message": subscription_message,
         "is_blocked": is_blocked,
         "allowed_config_domains": allowed_config_domains,
+        "practice": practice,
     }
 
 

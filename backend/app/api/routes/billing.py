@@ -1,4 +1,6 @@
 import json
+from datetime import datetime
+
 import stripe
 from typing import Annotated, Optional
 from pydantic import BaseModel
@@ -10,7 +12,9 @@ from app.core.config import get_settings
 from app.core.database import get_session
 from app.core.security import get_current_user
 from app.core.rate_limit import limiter
+from app.models.dealership import Dealership
 from app.models.user import User
+from app.services.entitlement import resolve_entitlement
 
 settings = get_settings()
 stripe.api_key = settings.stripe_secret_key
@@ -35,6 +39,65 @@ def _plan_from_subscription(subscription: dict):
     except (KeyError, IndexError, TypeError):
         return None
     return PRICE_TO_PLAN.get(price_id)
+
+
+# ── Practice add-on checkout (step 4) ─────────────────────────
+# Registered BEFORE /checkout/{plan} so the static "practice" path wins over the
+# param route (otherwise "practice" would be rejected as an invalid plan).
+@router.post("/checkout/practice")
+async def create_practice_checkout(
+    current_user: Annotated[User, Depends(get_current_user)],
+    session: AsyncSession = Depends(get_session),
+):
+    """
+    Start a Checkout session for the Practice add-on ($199/mo). Option A: a SEPARATE
+    subscription on the manager's existing Stripe customer. Manager + active
+    Dealership plan only. The add-on carries metadata.kind='practice_addon' so the
+    webhook routes it to the add-on handler and NEVER touches any user's plan fields.
+    """
+    # Auth guards FIRST — a non-manager (or a manager without an active Dealership
+    # plan) always gets 403, even before the price is configured.
+    if current_user.role != "manager" or not current_user.dealership_id:
+        raise HTTPException(status_code=403, detail={"code": "PRACTICE_REQUIRES_DEALERSHIP"})
+
+    ent = await resolve_entitlement(current_user, session)
+    if not (ent["status"] == "active" and ent["plan"] == "dealership"):
+        raise HTTPException(status_code=403, detail={"code": "PRACTICE_REQUIRES_DEALERSHIP"})
+
+    if not settings.stripe_price_practice:
+        # Optional config: if the live price isn't set yet, don't 500 — 503 so prod
+        # can boot before the Stripe product exists.
+        raise HTTPException(status_code=503, detail="Practice add-on is not available yet.")
+
+    if not current_user.stripe_customer_id:
+        customer = stripe.Customer.create(
+            email=current_user.email,
+            name=current_user.full_name,
+            metadata={"user_id": current_user.id, "dealership": current_user.dealership_name},
+        )
+        current_user.stripe_customer_id = customer.id
+        session.add(current_user)
+        await session.commit()
+        customer_id = customer.id
+    else:
+        customer_id = current_user.stripe_customer_id
+
+    addon_meta = {
+        "kind": "practice_addon",
+        "dealership_id": str(current_user.dealership_id),
+        "manager_user_id": str(current_user.id),
+    }
+    checkout = stripe.checkout.Session.create(
+        customer=customer_id,
+        payment_method_types=["card"],
+        line_items=[{"price": settings.stripe_price_practice, "quantity": 1}],
+        mode="subscription",
+        subscription_data={"metadata": addon_meta},
+        success_url="https://dealersorbit.com/?practice_added=true",
+        cancel_url="https://dealersorbit.com/#pricing",
+        metadata=addon_meta,
+    )
+    return {"url": checkout.url, "checkout_url": checkout.url, "session_id": checkout.id}
 
 
 # ── Create checkout session ───────────────────────────────────
@@ -138,19 +201,97 @@ async def stripe_webhook(
     obj = event.get("data", {}).get("object", {})
 
     # ── Handle events ─────────────────────────────────────────
+    # Practice add-on (step 4) events are routed to add-on handlers that touch ONLY
+    # the dealership's add-on fields — never a user's subscription_status/purchased_plan.
     if event_type == "checkout.session.completed":
-        await _handle_checkout_complete(obj, session)
+        if (obj.get("metadata") or {}).get("kind") == "practice_addon":
+            await _handle_practice_addon_checkout(obj, session)
+        else:
+            await _handle_checkout_complete(obj, session)
 
     elif event_type == "customer.subscription.updated":
-        await _handle_subscription_updated(obj, session)
+        if not await _try_handle_addon_subscription(obj, session, event_type):
+            await _handle_subscription_updated(obj, session)
 
     elif event_type in ("customer.subscription.deleted", "customer.subscription.paused"):
-        await _handle_subscription_cancelled(obj, session)
+        if not await _try_handle_addon_subscription(obj, session, event_type):
+            await _handle_subscription_cancelled(obj, session)
 
     elif event_type == "invoice.payment_failed":
         await _handle_payment_failed(obj, session)
 
     return {"status": "ok"}
+
+
+# ── Practice add-on webhook handlers (step 4) ─────────────────
+async def _handle_practice_addon_checkout(session_obj: dict, db):
+    """A practice-addon Checkout completed → activate the add-on on the dealership.
+    NEVER touches any user row (so the dealership-salesperson decouple can't fire)."""
+    meta = session_obj.get("metadata") or {}
+    dealership_id = meta.get("dealership_id")
+    subscription_id = session_obj.get("subscription")
+    if not dealership_id:
+        return
+    dealership = await db.get(Dealership, int(dealership_id))
+    if not dealership:
+        return
+
+    dealership.practice_addon_subscription_id = subscription_id
+    dealership.practice_addon_status = "active"
+    # Pull the paid-through date from the subscription. A StripeObject isn't a dict —
+    # use [] indexing, never .get() (bug #41).
+    try:
+        sub = stripe.Subscription.retrieve(subscription_id)
+        cpe = sub["current_period_end"]
+        if cpe:
+            dealership.practice_addon_current_period_end = datetime.utcfromtimestamp(cpe)
+    except Exception as e:  # noqa: BLE001
+        print(f"[billing] practice addon period fetch failed: {e}")
+
+    db.add(dealership)
+    await db.commit()
+
+
+async def _try_handle_addon_subscription(subscription: dict, db, event_type: str) -> bool:
+    """
+    If this subscription is a dealership's Practice add-on, update the dealership's
+    add-on fields and return True so the caller SKIPS the user-plan handlers.
+    Returns False if it's an ordinary plan subscription (caller handles it normally).
+
+    `subscription` here is already a plain dict (json.loads of the raw webhook body).
+    """
+    sub_id = subscription.get("id")
+    meta = subscription.get("metadata") or {}
+
+    dealership = None
+    if sub_id:
+        dealership = (await db.exec(
+            select(Dealership).where(Dealership.practice_addon_subscription_id == sub_id)
+        )).first()
+    # Fallback for the first event (before the checkout handler stored the id).
+    if dealership is None and meta.get("kind") == "practice_addon" and meta.get("dealership_id"):
+        dealership = await db.get(Dealership, int(meta["dealership_id"]))
+
+    if dealership is None:
+        return False
+
+    dealership.practice_addon_subscription_id = sub_id
+    cpe = subscription.get("current_period_end")
+    if cpe:
+        dealership.practice_addon_current_period_end = datetime.utcfromtimestamp(cpe)
+
+    if event_type in ("customer.subscription.deleted", "customer.subscription.paused"):
+        dealership.practice_addon_status = "cancelled"
+    elif subscription.get("cancel_at_period_end"):
+        # Cancel scheduled — access stays until current_period_end; still "active" now.
+        dealership.practice_addon_status = "active"
+    else:
+        status = subscription.get("status")
+        dealership.practice_addon_status = "active" if status in ("active", "trialing") else status
+
+    db.add(dealership)
+    await db.commit()
+    return True
 
 
 # ── Webhook helpers ───────────────────────────────────────────

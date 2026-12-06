@@ -85,6 +85,10 @@ class Settings(BaseSettings):
     stripe_price_pro: str = ''         # DealersOrbit Pro — price_1Tp7icIRLDxVTJpOSX7qGj9E
     stripe_price_elite: str = ''       # DealersOrbit Elite — price_1TbjrKIRLDxVTJpOfnhZjm80
     stripe_price_dealership: str = ''  # DealersOrbit Dealership — price_1TbjojIRLDxVTJpObCuDLuho
+    # Practice add-on ($199/mo, step 4). OPTIONAL (default empty) so prod can't crash
+    # at startup before the env var is set. When empty, POST /billing/checkout/practice
+    # returns 503. Never add this to PRICE_MAP — 'practice' is not a plan.
+    stripe_price_practice: str = ''    # DealersOrbit Practice add-on
 
     # ── CORS ──────────────────────────────────────────────────
     # Which frontend URLs are allowed to talk to this backend

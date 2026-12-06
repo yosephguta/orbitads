@@ -12,6 +12,7 @@ Rate-limited with slowapi. Per bugs #70/#71 this file:
 """
 import hashlib
 import html
+import ipaddress
 import json
 import re
 from datetime import datetime, timedelta
@@ -57,10 +58,29 @@ def _is_bot(ua: str) -> bool:
     return any(b in low for b in _BOT_UAS)
 
 
-def _client_ip(request: Request) -> str:
-    xff = request.headers.get("x-forwarded-for")
-    if xff:
-        return xff.split(",")[0].strip()
+def client_ip(request: Request) -> str:
+    """
+    Best-effort real visitor IP for the /v/* routes.
+
+    These requests are proxied by Netlify (dealersorbit.com/v/* → the backend), so
+    both `request.client.host` AND `x-forwarded-for` are Netlify EDGE IPs, not the
+    visitor (confirmed in prod: visitor 50.235.192.178 was logged as 184.194.35.12
+    / 184.195.1.66). Netlify only guarantees the true client IP in the
+    `x-nf-client-connection-ip` header. Use it when present and a valid IP; else
+    fall back to the remote address.
+
+    A spoofed `x-nf-client-connection-ip` on a DIRECT (non-Netlify) hit to the API
+    can only dodge a rate limit — acceptable (DECISIONS.md "Share-page visitor IP").
+    Used both as the slowapi key_func for /v/* and for the event ip_hash.
+    """
+    hdr = request.headers.get("x-nf-client-connection-ip")
+    if hdr:
+        candidate = hdr.strip()
+        try:
+            ipaddress.ip_address(candidate)
+            return candidate
+        except ValueError:
+            pass  # garbage header → fall through to the remote address
     return request.client.host if request.client else "0.0.0.0"
 
 
@@ -84,7 +104,7 @@ def _first_photo(job: Optional[Job]) -> str:
 
 # ── GET /v/{token} ────────────────────────────────────────────
 @router.get("/v/{token}", response_class=HTMLResponse)
-@limiter.limit("60/minute")
+@limiter.limit("60/minute", key_func=client_ip)
 async def view_share(
     request: Request,
     token: str,
@@ -142,7 +162,7 @@ async def view_share(
 
 # ── POST /v/{token}/event ─────────────────────────────────────
 @router.post("/v/{token}/event", status_code=status.HTTP_204_NO_CONTENT)
-@limiter.limit("60/minute")
+@limiter.limit("60/minute", key_func=client_ip)
 async def post_event(
     request: Request,
     token: str,
@@ -190,7 +210,7 @@ async def post_event(
             return Response(status_code=status.HTTP_204_NO_CONTENT)
 
         ip_hash = hashlib.sha256(
-            (_client_ip(request) + get_settings().secret_key).encode("utf-8")
+            (client_ip(request) + get_settings().secret_key).encode("utf-8")
         ).hexdigest()
         ev = VideoShareEvent(
             share_id=share.id,

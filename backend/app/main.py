@@ -43,6 +43,9 @@ from app.models.blocked_photo_host import BlockedPhotoHost  # noqa — ensures t
 from app.models.saved_script import SavedScript  # noqa — ensures table is created
 from app.models.photo_classification_cache import PhotoClassificationCache  # noqa — ensures table is created
 from app.models.video_share import VideoShare, VideoShareEvent  # noqa — ensures tables are created
+from app.models.appointment_prep import AppointmentPrep  # noqa — ensures table is created (before practice FK)
+from app.models.practice import PracticeSession, PracticeTurn  # noqa — ensures tables are created
+from app.models.dealership_activity import DealershipActivityEvent  # noqa — ensures table is created
 from app.api.routes import auth, jobs, uploads, photos, listings, billing, outros, inventory, shares, share_page
 from app.api.routes.dealer_configs import router as dealer_configs_router
 from app.api.routes.saved_scripts import router as saved_scripts_router
