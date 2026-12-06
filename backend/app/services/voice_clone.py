@@ -97,6 +97,7 @@ async def text_to_speech(
     voice_id: str,
     model_id: str = "eleven_turbo_v2",
     user_id: Optional[int] = None,
+    call_type: str = "voice_tts",
 ) -> bytes:
     """
     Convert text to speech using a cloned voice.
@@ -156,7 +157,7 @@ async def text_to_speech(
         try:
             from app.services.analytics import record_api_usage
             await record_api_usage(
-                "voice_tts",
+                call_type,
                 user_id=user_id,
                 quantity=len(text or ""),
                 input_tokens=None,
@@ -164,7 +165,7 @@ async def text_to_speech(
                 model=model_id,
             )
         except Exception as usage_err:  # noqa: BLE001
-            print(f"[usage] voice_tts log failed: {usage_err}")
+            print(f"[usage] {call_type} log failed: {usage_err}")
 
         # Response body is the raw MP3 bytes
         return response.content

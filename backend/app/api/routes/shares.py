@@ -125,6 +125,10 @@ async def create_share(
     await session.commit()
     await session.refresh(share)
 
+    # Activity (dealership members only; no-op for independents — bug-safe helper).
+    from app.services.activity_log import log_activity
+    await log_activity(current_user, "share_created", ref_id=share.id, meta={"job_id": job.id})
+
     return ShareCreateResponse(
         id=share.id,
         token=share.token,

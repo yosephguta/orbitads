@@ -34,6 +34,8 @@ from app.models.dealership_inventory import (
 )
 from app.models.inventory_highlights import InventoryHighlights
 from app.services import highlights as highlights_svc
+from app.services.activity_log import log_activity
+from app.services.alternatives import find_alternatives
 from app.services.body_style import normalize_body_style
 from app.services.config_access import _bare_domain, get_config_access
 from app.services.vin_decoder import decode_vin
@@ -397,6 +399,15 @@ async def list_inventory(
 
     rows = (await session.exec(stmt)).all()
     items = [DealershipInventoryRead.model_validate(r) for r in rows]
+
+    # Activity: a search (with a query) — collapse rapid keystrokes into one row
+    # per 10s, storing the latest query + result count (not every keystroke).
+    if q and q.strip():
+        await log_activity(
+            current_user, "inventory_search",
+            meta={"q": q.strip()[:100], "result_count": int(total)},
+            collapse_seconds=10,
+        )
     return {"items": items, "total": total}
 
 
@@ -413,6 +424,7 @@ async def get_inventory_item(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Inventory item not found.",
         )
+    await log_activity(current_user, "car_detail_open", inventory_id=row.id)
     return row
 
 
@@ -551,6 +563,11 @@ async def put_specs(
     session.add(row)
     await session.commit()
     await session.refresh(row)
+    await log_activity(
+        current_user, "specs_captured",
+        inventory_id=row.id,
+        meta={"spec_rows": len(clean_spec_table), "packages": len(clean_packages)},
+    )
     return row
 
 
@@ -584,6 +601,10 @@ async def get_highlights(
         )
     )).first()
     if existing and existing.input_hash == want_hash:
+        await log_activity(
+            current_user, "highlights_viewed",
+            inventory_id=row.id, meta={"cached": True, "language": lang},
+        )
         return {
             "highlights": json.loads(existing.highlights_json or "[]"),
             "language": lang,
@@ -643,6 +664,10 @@ async def get_highlights(
                     detail={"code": "HIGHLIGHTS_UNAVAILABLE"},
                 )
 
+    await log_activity(
+        current_user, "highlights_viewed",
+        inventory_id=row.id, meta={"cached": False, "language": lang},
+    )
     return {
         "highlights": json.loads(saved.highlights_json or "[]"),
         "language": lang,
@@ -674,42 +699,9 @@ async def get_alternatives(
     if row.price is None:
         return {"items": [], "reason": "no_price"}
 
-    filters = [
-        DealershipInventory.dealership_id == current_user.dealership_id,
-        DealershipInventory.status == "active",
-        DealershipInventory.id != row.id,
-        DealershipInventory.body_class == row.body_class,
-        DealershipInventory.price.is_not(None),
-        DealershipInventory.price >= row.price * 0.9,
-        DealershipInventory.price <= row.price * 1.1,
-    ]
-    if row.year is not None:
-        filters.append(DealershipInventory.year >= row.year - 2)
-        filters.append(DealershipInventory.year <= row.year + 2)
-
-    candidates = (await session.exec(
-        select(DealershipInventory).where(*filters)
-    )).all()
-
-    scored = []
-    for c in candidates:
-        price_diff = (c.price - row.price) if c.price is not None else None
-        year_diff = (c.year - row.year) if (c.year is not None and row.year is not None) else None
-        mileage_diff = (
-            (c.mileage - row.mileage)
-            if (c.mileage is not None and row.mileage is not None) else None
-        )
-        # Closeness score — lower is closer. NULL mileage = neutral (0).
-        score = abs(price_diff) / row.price if price_diff is not None else 0.0
-        if year_diff is not None:
-            score += abs(year_diff) / 5.0
-        if mileage_diff is not None:
-            score += abs(mileage_diff) / 50000.0
-        item = DealershipInventoryRead.model_validate(c).model_dump()
-        item["price_diff"] = price_diff
-        item["year_diff"] = year_diff
-        item["mileage_diff"] = mileage_diff
-        scored.append((score, item))
-
-    scored.sort(key=lambda t: t[0])
-    return {"items": [it for _, it in scored[:limit]], "reason": None}
+    items = await find_alternatives(session, row, limit)
+    await log_activity(
+        current_user, "alternatives_requested",
+        inventory_id=row.id, meta={"result_count": len(items)},
+    )
+    return {"items": items, "reason": None}
