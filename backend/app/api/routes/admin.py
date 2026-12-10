@@ -552,6 +552,140 @@ async def trigger_weekly_report(
     return summary
 
 
+# ══════════════════════════════════════════════════════════════
+# STEP A — Dealership insights (admin mirror of the manager routes)
+# Same service functions as /manager/*, but dealership_id/user_id come from the PATH
+# (admin is not dealership-scoped). None of these return transcripts, prep notes, or
+# briefing_json (leak rule). An unknown dealership/user/share → 404.
+# ══════════════════════════════════════════════════════════════
+from app.models.video_share import VideoShare  # noqa: E402
+from app.services import dealership_insights as _insights  # noqa: E402
+
+
+def _insights_window(since: Optional[str], until: Optional[str]) -> tuple:
+    s, u = parse_dt(since), parse_dt(until)
+    ds, du = _insights.month_window()
+    return (s or ds), (u or du)
+
+
+async def _require_dealership(session, dealership_id: int) -> Dealership:
+    dealership = await session.get(Dealership, dealership_id)
+    if not dealership:
+        raise HTTPException(status_code=404, detail="Dealership not found.")
+    return dealership
+
+
+async def _dealership_manager_id(session, dealership_id: int) -> Optional[int]:
+    """The dealership's manager (role='manager' AND dealership_id==id — the user side is
+    source of truth), excluded from team lists/averages just like the manager view."""
+    mgr = (await session.exec(
+        select(User).where(User.role == "manager", User.dealership_id == dealership_id)
+    )).first()
+    return mgr.id if mgr else None
+
+
+def _parse_insights_window_or_422(since, until):
+    try:
+        return _insights_window(since, until)
+    except ValueError:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                            detail="`since`/`until` must be ISO format, e.g. 2026-12-01.")
+
+
+@router.get("/dealerships/{dealership_id}/team")
+async def admin_team_roster(
+    dealership_id: int,
+    session: Annotated[SQLModelAsyncSession, Depends(get_session)],
+    _admin: Annotated[User, Depends(get_current_admin)],
+    since: Optional[str] = Query(default=None),
+    until: Optional[str] = Query(default=None),
+):
+    await _require_dealership(session, dealership_id)
+    s, u = _parse_insights_window_or_422(since, until)
+    exclude = await _dealership_manager_id(session, dealership_id)
+    return await _insights.team_roster(session, dealership_id, exclude, s, u)
+
+
+@router.get("/dealerships/{dealership_id}/practice")
+async def admin_practice_overview(
+    dealership_id: int,
+    session: Annotated[SQLModelAsyncSession, Depends(get_session)],
+    _admin: Annotated[User, Depends(get_current_admin)],
+    since: Optional[str] = Query(default=None),
+    until: Optional[str] = Query(default=None),
+):
+    await _require_dealership(session, dealership_id)
+    s, u = _parse_insights_window_or_422(since, until)
+    exclude = await _dealership_manager_id(session, dealership_id)
+    return await _insights.practice_overview(session, dealership_id, exclude, s, u)
+
+
+@router.get("/users/{user_id}/practice")
+async def admin_rep_practice(
+    user_id: int,
+    session: Annotated[SQLModelAsyncSession, Depends(get_session)],
+    _admin: Annotated[User, Depends(get_current_admin)],
+):
+    target = await session.get(User, user_id)
+    if not target:
+        raise HTTPException(status_code=404, detail="User not found.")
+    return await _insights.rep_practice_detail(session, target)
+
+
+@router.get("/dealerships/{dealership_id}/shares")
+async def admin_team_shares(
+    dealership_id: int,
+    session: Annotated[SQLModelAsyncSession, Depends(get_session)],
+    _admin: Annotated[User, Depends(get_current_admin)],
+    since: Optional[str] = Query(default=None),
+    until: Optional[str] = Query(default=None),
+    user_id: Optional[int] = Query(default=None),
+):
+    await _require_dealership(session, dealership_id)
+    s, u = _parse_insights_window_or_422(since, until)
+    return await _insights.shares_list(session, dealership_id, s, u, user_id=user_id)
+
+
+@router.get("/shares/{share_id}/video")
+async def admin_play_share(
+    share_id: int,
+    session: Annotated[SQLModelAsyncSession, Depends(get_session)],
+    _admin: Annotated[User, Depends(get_current_admin)],
+):
+    share = await session.get(VideoShare, share_id)
+    if not share:
+        raise HTTPException(status_code=404, detail="Share not found.")
+    return await _insights.share_video(session, share)
+
+
+@router.get("/users/{user_id}/tools")
+async def admin_rep_tools(
+    user_id: int,
+    session: Annotated[SQLModelAsyncSession, Depends(get_session)],
+    _admin: Annotated[User, Depends(get_current_admin)],
+    since: Optional[str] = Query(default=None),
+    until: Optional[str] = Query(default=None),
+):
+    target = await session.get(User, user_id)
+    if not target:
+        raise HTTPException(status_code=404, detail="User not found.")
+    s, u = _parse_insights_window_or_422(since, until)
+    return await _insights.rep_tools(session, target, s, u)
+
+
+@router.get("/dealerships/{dealership_id}/cars/top")
+async def admin_top_cars(
+    dealership_id: int,
+    session: Annotated[SQLModelAsyncSession, Depends(get_session)],
+    _admin: Annotated[User, Depends(get_current_admin)],
+    since: Optional[str] = Query(default=None),
+    until: Optional[str] = Query(default=None),
+):
+    await _require_dealership(session, dealership_id)
+    s, u = _parse_insights_window_or_422(since, until)
+    return await _insights.top_cars(session, dealership_id, s, u)
+
+
 # ── STEP 2: DealerPlatform review queue ───────────────────────
 class RejectBody(BaseModel):
     reason: Optional[str] = None

@@ -12,7 +12,11 @@ from app.services.weekly_report import (
     get_user_weekly_stats,
     format_user_report_email,
     format_manager_report_email,
+    render_practice_section,
+    render_shares_section,
 )
+from app.services import dealership_insights as insights
+from app.services import practice_stats
 
 settings = get_settings()
 resend.api_key = settings.resend_api_key
@@ -35,6 +39,68 @@ def last_week_window(now: datetime = None) -> tuple:
     week_start  = last_monday.replace(hour=0, minute=0, second=0, microsecond=0)
     week_end    = week_start + timedelta(days=7)
     return week_start, week_end
+
+
+async def _build_stepA_sections(session, dealership, staff, week_start, week_end) -> tuple:
+    """(practice_html, shares_html) for the report's week window.
+
+    Practice: shown only if the dealership has the add-on OR any counted session that week.
+    Videos sent: shown only if any shares that week. Both reuse the same helpers +
+    practice_stats as the dashboard, so the email and dashboard can't diverge. Levels/
+    progress use FULL history; the session/videos counts follow the week window.
+    """
+    user_ids = [u.id for u in staff]
+    name_by_id = {u.id: (u.full_name or u.email) for u in staff}
+    if not user_ids:
+        return "", ""
+
+    # Practice
+    pw = await insights._practice_window_counts(session, user_ids, week_start, week_end)
+    valid = await insights._rep_valid_sessions(session, user_ids)
+    reps_stats = [practice_stats.rep_stats(valid.get(uid, [])) for uid in user_ids]
+    team_levels = practice_stats.team_levels(reps_stats)
+    skill_levels = {k: team_levels[k] for k in practice_stats.SKILLS if team_levels[k] is not None}
+    team_weakest = None
+    if skill_levels:
+        wk = min(skill_levels, key=lambda k: skill_levels[k])
+        team_weakest = {"skill": wk, "level": skill_levels[wk]}
+
+    addon = insights.addon_state(dealership)
+    any_session = any(pw[uid]["sessions"] > 0 for uid in user_ids)
+    practice_html = ""
+    if addon["has_addon"] or any_session:
+        rep_rows = []
+        for uid in user_ids:
+            if pw[uid]["sessions"] <= 0:
+                continue
+            rs = practice_stats.rep_stats(valid.get(uid, []))
+            rep_rows.append({
+                "name": name_by_id[uid],
+                "sessions": pw[uid]["sessions"],
+                "level": rs["overall_level"],
+                "progress": rs["overall_progress"],
+            })
+        rep_rows.sort(key=lambda r: r["sessions"], reverse=True)
+        # Render even if rep_rows is empty-but-addon → the helper returns "" on empty rows,
+        # so with the add-on but no sessions the section is simply omitted (keeps it compact).
+        practice_html = render_practice_section(rep_rows, team_weakest)
+
+    # Videos sent
+    sw = await insights._shares_window(session, user_ids, week_start, week_end)
+    share_rows = []
+    for uid in user_ids:
+        if sw[uid]["sent"] <= 0:
+            continue
+        share_rows.append({
+            "name": name_by_id[uid],
+            "sent": sw[uid]["sent"],
+            "opened": sw[uid]["opened"],
+            "watched": sw[uid]["watched"],
+        })
+    share_rows.sort(key=lambda r: r["sent"], reverse=True)
+    shares_html = render_shares_section(share_rows)
+
+    return practice_html, shares_html
 
 
 async def send_dealership_weekly_report(
@@ -101,11 +167,18 @@ async def send_dealership_weekly_report(
     summary['total_sold']      = sum(s['stats']['vehicles_sold']   for s in staff_stats)
     summary['recipient']       = manager.email
 
+    # ── Step A: practice + videos-sent sections for the report's week window ──
+    practice_html, shares_html = await _build_stepA_sections(
+        session, dealership, staff, week_start, week_end
+    )
+
     html = format_manager_report_email(
         manager     = manager,
         dealership  = dealership,
         staff_stats = staff_stats,
         week_start  = week_start,
+        practice_section_html = practice_html,
+        shares_section_html   = shares_html,
     )
 
     try:

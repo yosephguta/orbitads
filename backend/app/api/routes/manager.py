@@ -27,6 +27,7 @@ from app.core.security import get_current_manager
 from app.models.ad_event import AdEvent
 from app.models.listing import Listing
 from app.models.user import User
+from app.models.video_share import VideoShare
 from app.services.weekly_report import get_user_weekly_stats
 from app.services.user_activity import (
     POSTED_EVENTS,
@@ -35,8 +36,26 @@ from app.services.user_activity import (
     get_user_activity,
     parse_dt,
 )
+from app.services import dealership_insights as insights
 
 router = APIRouter(prefix="/manager", tags=["manager"])
+
+
+def _window(since: Optional[str], until: Optional[str]) -> tuple:
+    """Parse since/until (ISO → naive UTC) with the default window = this calendar month
+    (UTC). Raises ValueError on bad input (callers translate to 422)."""
+    s, u = parse_dt(since), parse_dt(until)
+    ds, du = insights.month_window()
+    return (s or ds), (u or du)
+
+
+async def _require_member(session, dealership_id: int, user_id: int) -> User:
+    """Return the target user IF they're in this dealership, else raise 404 (never 403 —
+    a manager must not be able to probe for user ids outside their scope)."""
+    target = await session.get(User, user_id)
+    if not target or target.dealership_id != dealership_id:
+        raise HTTPException(status_code=404, detail="User not found.")
+    return target
 
 
 # ── Helpers ───────────────────────────────────────────────────
@@ -76,48 +95,28 @@ def _parse_since(since: str) -> datetime:
 async def team_roster(
     session: Annotated[SQLModelAsyncSession, Depends(get_session)],
     manager: Annotated[User, Depends(get_current_manager)],
+    since: Optional[str] = Query(default=None, description="ISO date; windows the practice/videos columns. Default = this calendar month (UTC)."),
+    until: Optional[str] = Query(default=None, description="ISO date; end of the practice/videos window."),
 ):
     """
-    The manager's salespeople + a lifetime activity snapshot each.
+    The manager's salespeople + an activity snapshot each.
 
-    Decision — the manager is EXCLUDED from their own roster (filtered by
-    User.id != manager.id). "Team roster" reads as the people you manage;
-    listing yourself as a row in your own team table is confusing in a UI, and
-    a manager typically doesn't generate ads. (The live leaderboard, by
-    contrast, includes all staff to stay identical to the emailed one — see
-    /manager/leaderboard.)
+    Decision — the manager is EXCLUDED from their own roster. "Team roster" reads as
+    the people you manage; listing yourself as a row in your own team table is confusing.
+
+    Shape is ADDITIVE over the original roster: the existing generated/posted/sold
+    (all-time) + last_active keys are preserved; step A adds practice_sessions,
+    practice_used_this_month, overall_level, videos_sent, open_rate, watch_rate (the
+    practice/videos counts follow the window; the level is full history). last_active is
+    now the latest across ad events, activity events, practice, and shares.
     """
-    dealership_id = manager.dealership_id  # scope: from the token, never the request
-
-    members = (
-        await session.exec(
-            select(User)
-            .where(User.dealership_id == dealership_id, User.id != manager.id)
-            .order_by(User.full_name)
-        )
-    ).all()
-    user_ids = [u.id for u in members]
-
-    counts = await event_counts(session, user_ids)
-    last = await last_active(session, user_ids)
-
-    return {
-        "dealership_id": dealership_id,
-        "count": len(members),
-        "team": [
-            {
-                "id": u.id,
-                "full_name": u.full_name,
-                "email": u.email,
-                "role": u.role,
-                "last_active": last.get(u.id),
-                "generated": counts[u.id]["generated"],
-                "posted": counts[u.id]["posted"],
-                "sold": counts[u.id]["sold"],
-            }
-            for u in members
-        ],
-    }
+    try:
+        s, u = _window(since, until)
+    except ValueError:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                            detail="`since`/`until` must be ISO format, e.g. 2026-12-01.")
+    # scope: from the token, never the request. Exclude the manager from their own roster.
+    return await insights.team_roster(session, manager.dealership_id, manager.id, s, u)
 
 
 # ── STEP 2: Per-salesperson activity detail ───────────────────
@@ -290,3 +289,107 @@ async def vehicles_posted_vs_sold(
         "posted": [_vehicle(lst) for lst in posted],
         "sold": [_vehicle(lst) for lst in sold],
     }
+
+
+# ── STEP A: Practice, Videos Sent, Tools, Top cars ────────────
+# Every route derives scope from manager.dealership_id (hard rule). Rep-scoped routes
+# 404 (not 403) when the user/share isn't in the manager's dealership. None of these
+# return practice transcripts, prep notes, or briefing_json (leak rule).
+
+@router.get("/practice")
+async def practice_overview(
+    session: Annotated[SQLModelAsyncSession, Depends(get_session)],
+    manager: Annotated[User, Depends(get_current_manager)],
+    since: Optional[str] = Query(default=None),
+    until: Optional[str] = Query(default=None),
+):
+    """Team practice overview (add-on state, team skill levels, per-rep table). Levels/
+    progress use full history; the session/completed/abandoned counts follow the window."""
+    try:
+        s, u = _window(since, until)
+    except ValueError:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                            detail="`since`/`until` must be ISO format.")
+    return await insights.practice_overview(session, manager.dealership_id, manager.id, s, u)
+
+
+@router.get("/team/{user_id}/practice")
+async def rep_practice(
+    user_id: int,
+    session: Annotated[SQLModelAsyncSession, Depends(get_session)],
+    manager: Annotated[User, Depends(get_current_manager)],
+):
+    """One rep's practice profile: skill levels/progress/trend (full history), per-scenario
+    breakdown, and a session list (no transcript)."""
+    target = await _require_member(session, manager.dealership_id, user_id)
+    return await insights.rep_practice_detail(session, target)
+
+
+@router.get("/shares")
+async def team_shares(
+    session: Annotated[SQLModelAsyncSession, Depends(get_session)],
+    manager: Annotated[User, Depends(get_current_manager)],
+    since: Optional[str] = Query(default=None),
+    until: Optional[str] = Query(default=None),
+    user_id: Optional[int] = Query(default=None, description="Narrow to one rep (must be in the dealership)."),
+):
+    """Every share link from the team in the window (+ per-rep summary). `user_id` narrows
+    to one rep's rows (the rep-detail 'Videos sent' tab)."""
+    try:
+        s, u = _window(since, until)
+    except ValueError:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                            detail="`since`/`until` must be ISO format.")
+    if user_id is not None:
+        await _require_member(session, manager.dealership_id, user_id)
+    return await insights.shares_list(session, manager.dealership_id, s, u, user_id=user_id)
+
+
+@router.get("/shares/{share_id}/video")
+async def play_team_share(
+    share_id: int,
+    session: Annotated[SQLModelAsyncSession, Depends(get_session)],
+    manager: Annotated[User, Depends(get_current_manager)],
+):
+    """Fresh presigned URL for a team share's video, or video_expired. 404 if the share
+    isn't in the manager's dealership."""
+    share = await session.get(VideoShare, share_id)
+    if not share:
+        raise HTTPException(status_code=404, detail="Share not found.")
+    await _require_member(session, manager.dealership_id, share.user_id)
+    return await insights.share_video(session, share)
+
+
+@router.get("/team/{user_id}/tools")
+async def rep_tools(
+    user_id: int,
+    session: Annotated[SQLModelAsyncSession, Depends(get_session)],
+    manager: Annotated[User, Depends(get_current_manager)],
+    since: Optional[str] = Query(default=None),
+    until: Optional[str] = Query(default=None),
+):
+    """Tool-usage counts in the window + a prep list (customer, cars, date, practiced).
+    Never returns prep notes or briefing."""
+    try:
+        s, u = _window(since, until)
+    except ValueError:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                            detail="`since`/`until` must be ISO format.")
+    target = await _require_member(session, manager.dealership_id, user_id)
+    return await insights.rep_tools(session, target, s, u)
+
+
+@router.get("/cars/top")
+async def top_cars(
+    session: Annotated[SQLModelAsyncSession, Depends(get_session)],
+    manager: Annotated[User, Depends(get_current_manager)],
+    since: Optional[str] = Query(default=None),
+    until: Optional[str] = Query(default=None),
+):
+    """Most-viewed cars (car_detail_open + prep appearances) in the window."""
+    try:
+        s, u = _window(since, until)
+    except ValueError:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                            detail="`since`/`until` must be ISO format.")
+    return await insights.top_cars(session, manager.dealership_id, s, u)

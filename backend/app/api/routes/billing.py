@@ -41,19 +41,54 @@ def _plan_from_subscription(subscription: dict):
     return PRICE_TO_PLAN.get(price_id)
 
 
-# ── Practice add-on checkout (step 4) ─────────────────────────
+# ── Practice add-on checkout (step 4; dashboard return_to added step A) ────────
+class PracticeCheckoutBody(BaseModel):
+    # Optional. "dashboard" → return to the manager dashboard Practice page after
+    # checkout (used by the dashboard add-on button, step A). Any other value / omitted
+    # → the original website return URLs, so the LIVE extension keeps working unchanged.
+    return_to: Optional[str] = None
+
+
+def _practice_checkout_urls(return_to: Optional[str]) -> tuple:
+    """(success_url, cancel_url) for the Practice add-on checkout.
+
+    return_to == 'dashboard' → the manager dashboard Practice page (prod host, or
+    localhost:5173 in dev — same environment switch the rest of the app uses,
+    settings.environment). Otherwise the unchanged website URLs (default behavior)."""
+    if return_to == "dashboard":
+        base = (
+            "https://dashboard.dealersorbit.com"
+            if settings.environment == "production"
+            else "http://localhost:5173"
+        )
+        return (
+            f"{base}/manager/practice?practice_added=1",
+            f"{base}/manager/practice",
+        )
+    # Default (live extension): unchanged.
+    return (
+        "https://dealersorbit.com/?practice_added=true",
+        "https://dealersorbit.com/#pricing",
+    )
+
+
 # Registered BEFORE /checkout/{plan} so the static "practice" path wins over the
 # param route (otherwise "practice" would be rejected as an invalid plan).
 @router.post("/checkout/practice")
 async def create_practice_checkout(
     current_user: Annotated[User, Depends(get_current_user)],
     session: AsyncSession = Depends(get_session),
+    payload: Optional[PracticeCheckoutBody] = None,
 ):
     """
     Start a Checkout session for the Practice add-on ($199/mo). Option A: a SEPARATE
     subscription on the manager's existing Stripe customer. Manager + active
     Dealership plan only. The add-on carries metadata.kind='practice_addon' so the
     webhook routes it to the add-on handler and NEVER touches any user's plan fields.
+
+    Optional body {"return_to":"dashboard"} returns to the manager dashboard after
+    checkout; omitted → the original website return URLs (the live extension sends no
+    body, so its behavior is unchanged).
     """
     # Auth guards FIRST — a non-manager (or a manager without an active Dealership
     # plan) always gets 403, even before the price is configured.
@@ -87,14 +122,15 @@ async def create_practice_checkout(
         "dealership_id": str(current_user.dealership_id),
         "manager_user_id": str(current_user.id),
     }
+    success_url, cancel_url = _practice_checkout_urls(payload.return_to if payload else None)
     checkout = stripe.checkout.Session.create(
         customer=customer_id,
         payment_method_types=["card"],
         line_items=[{"price": settings.stripe_price_practice, "quantity": 1}],
         mode="subscription",
         subscription_data={"metadata": addon_meta},
-        success_url="https://dealersorbit.com/?practice_added=true",
-        cancel_url="https://dealersorbit.com/#pricing",
+        success_url=success_url,
+        cancel_url=cancel_url,
         metadata=addon_meta,
     )
     return {"url": checkout.url, "checkout_url": checkout.url, "session_id": checkout.id}

@@ -183,6 +183,8 @@ def format_manager_report_email(
     dealership:  Dealership,
     staff_stats: list,
     week_start:  datetime,
+    practice_section_html: str = "",
+    shares_section_html:   str = "",
 ) -> str:
     week_str = week_start.strftime('%B %d, %Y')
 
@@ -254,6 +256,8 @@ def format_manager_report_email(
         {leaderboard_rows}
       </tbody>
     </table>
+    {practice_section_html}
+    {shares_section_html}
 
     <p style="margin-top:20px;font-size:12px;color:#9ca3af;text-align:center">
       DealersOrbit Manager Dashboard ·
@@ -261,4 +265,93 @@ def format_manager_report_email(
     </p>
   </div>
 </div>
+'''
+
+
+# ── Step A: optional email sections (practice + videos sent) ──────────────────
+# Presentational only — the DATA is computed in send_weekly_reports.send_dealership_weekly_report
+# and passed in, so this file stays a pure HTML builder.
+_SKILL_LABELS = {
+    "rapport_discovery": "Rapport & discovery",
+    "product_knowledge_value": "Product knowledge",
+    "objection_handling": "Objection handling",
+    "payment_conversation": "Payment conversation",
+    "closing_next_step": "Closing",
+}
+
+
+def _fmt_level(v) -> str:
+    return "—" if v is None else f"{v:.1f}"
+
+
+def _fmt_progress(v) -> str:
+    if v is None:
+        return "—"
+    arrow = "▲" if v > 0 else ("▼" if v < 0 else "–")
+    color = "#16a34a" if v > 0 else ("#dc2626" if v < 0 else "#6b7280")
+    return f"<span style='color:{color}'>{arrow} {abs(v):.1f}</span>"
+
+
+def render_practice_section(rep_rows: list, team_weakest) -> str:
+    """rep_rows: [{name, sessions, level, progress}] (reps who practiced that week).
+    team_weakest: {skill, level} or None."""
+    if not rep_rows:
+        return ""
+    body = ""
+    for r in rep_rows:
+        body += (
+            "<tr>"
+            f"<td style='padding:10px 12px;font-size:13px;color:#374151'>{r['name']}</td>"
+            f"<td style='padding:10px 12px;font-size:13px;text-align:center'>{r['sessions']}</td>"
+            f"<td style='padding:10px 12px;font-size:13px;text-align:center'>{_fmt_level(r['level'])}</td>"
+            f"<td style='padding:10px 12px;font-size:13px;text-align:center'>{_fmt_progress(r['progress'])}</td>"
+            "</tr>"
+        )
+    weakest_note = ""
+    if team_weakest:
+        label = _SKILL_LABELS.get(team_weakest["skill"], team_weakest["skill"])
+        weakest_note = (
+            f"<p style='margin:10px 0 0;font-size:12px;color:#6b7280'>"
+            f"Team's weakest skill: <strong>{label}</strong> ({_fmt_level(team_weakest['level'])})</p>"
+        )
+    return f'''
+    <h3 style="color:#374151;margin:24px 0 12px">🎯 Sales Practice</h3>
+    <table style="width:100%;border-collapse:collapse;border:1px solid #e5e7eb;border-radius:8px;overflow:hidden">
+      <thead><tr style="background:#f3f4f6">
+        <th style="padding:10px 12px;font-size:12px;color:#6b7280;text-align:left">Salesperson</th>
+        <th style="padding:10px 12px;font-size:12px;color:#6b7280;text-align:center">Sessions</th>
+        <th style="padding:10px 12px;font-size:12px;color:#6b7280;text-align:center">Overall level</th>
+        <th style="padding:10px 12px;font-size:12px;color:#6b7280;text-align:center">Progress</th>
+      </tr></thead>
+      <tbody>{body}</tbody>
+    </table>
+    {weakest_note}
+'''
+
+
+def render_shares_section(rep_rows: list) -> str:
+    """rep_rows: [{name, sent, opened, watched}] (reps who sent a video that week)."""
+    if not rep_rows:
+        return ""
+    body = ""
+    for r in rep_rows:
+        body += (
+            "<tr>"
+            f"<td style='padding:10px 12px;font-size:13px;color:#374151'>{r['name']}</td>"
+            f"<td style='padding:10px 12px;font-size:13px;text-align:center'>{r['sent']}</td>"
+            f"<td style='padding:10px 12px;font-size:13px;text-align:center'>{r['opened']}</td>"
+            f"<td style='padding:10px 12px;font-size:13px;text-align:center'>{r['watched']}</td>"
+            "</tr>"
+        )
+    return f'''
+    <h3 style="color:#374151;margin:24px 0 12px">📹 Videos Sent</h3>
+    <table style="width:100%;border-collapse:collapse;border:1px solid #e5e7eb;border-radius:8px;overflow:hidden">
+      <thead><tr style="background:#f3f4f6">
+        <th style="padding:10px 12px;font-size:12px;color:#6b7280;text-align:left">Salesperson</th>
+        <th style="padding:10px 12px;font-size:12px;color:#6b7280;text-align:center">Sent</th>
+        <th style="padding:10px 12px;font-size:12px;color:#6b7280;text-align:center">Opened</th>
+        <th style="padding:10px 12px;font-size:12px;color:#6b7280;text-align:center">Watched</th>
+      </tr></thead>
+      <tbody>{body}</tbody>
+    </table>
 '''

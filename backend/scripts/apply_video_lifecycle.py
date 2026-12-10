@@ -1,23 +1,27 @@
 """
-Apply the 90-day S3 lifecycle rule for private videos (step 3).
+Apply the S3 lifecycle rules for DealersOrbit media (steps 3 + A).
 
-New final videos are stored under the private `videos/<uuid>/` prefix. This script
-adds (merges) a single lifecycle rule `expire-private-videos-90d` that deletes
-objects under `videos/` 90 days after creation.
+Manages TWO rules, merged into the bucket's lifecycle config (never removing other
+rules the bucket already has):
+  - `expire-private-videos-90d`   — prefix `videos/`   (private final videos), 90 days
+  - `expire-practice-audio-30d`   — prefix `practice/` (cached practice TTS mp3s), 30 days
 
 Why merge (read → modify → write): the S3 API
 `put-bucket-lifecycle-configuration` REPLACES the entire lifecycle configuration.
-So we must read the current config, keep every existing rule verbatim, drop only a
-previous copy of OUR rule (idempotent re-runs), append our rule, and write it back.
-We never remove an existing rule.
+So we read the current config, keep every existing rule verbatim, drop only previous
+copies of OUR two rules (idempotent re-runs), append ours, and write it back. We
+never remove an existing rule we didn't author.
 
 Usage (run from ~/orbitads/backend):
     python -m scripts.apply_video_lifecycle            # dry run (default): print before/after, write nothing
     python -m scripts.apply_video_lifecycle --apply    # actually write the merged config
 
-Reads creds/bucket/region from backend/.env (AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY,
-AWS_REGION, S3_BUCKET_NAME). As of 2026-11-25 the bucket has NO lifecycle config yet
-(NoSuchLifecycleConfiguration) — handled as an empty rule set.
+Env vars: read from backend/.env with `dotenv_values` and upper-cased, so this works
+whether the .env uses UPPER or lower-case keys (prod .env keys are LOWERCASE — see
+reports/2026-12-05-step3-s3-session.md; the old os.getenv calls returned None on prod).
+Creds/bucket/region are passed explicitly to boto3 (AWS_ACCESS_KEY_ID,
+AWS_SECRET_ACCESS_KEY, AWS_REGION, S3_BUCKET_NAME). As of 2026-11-25 the bucket had NO
+lifecycle config yet (NoSuchLifecycleConfiguration) — handled as an empty rule set.
 """
 import argparse
 import json
@@ -25,35 +29,57 @@ import os
 import sys
 from pathlib import Path
 
-# --- Explicit .env load so this works regardless of CWD (matches check_schema.py) ---
-_env_path = Path(__file__).resolve().parent.parent / ".env"
-if _env_path.exists():
-    from dotenv import load_dotenv
-    load_dotenv(_env_path, override=False)
+# --- Case-insensitive .env load: works regardless of CWD and regardless of whether
+# the .env keys are UPPER or lower case (prod is lowercase). dotenv_values reads the
+# file without mutating os.environ; we upper-case every key into our own lookup. We
+# fall back to os.environ (also upper-cased) so a real environment variable still wins
+# if .env is absent.
+from dotenv import dotenv_values  # noqa: E402
+
+_ENV_PATH = Path(__file__).resolve().parent.parent / ".env"
+
+
+def _load_env() -> dict:
+    env = {}
+    # os.environ first (real env), then .env file values override only if present.
+    for k, v in os.environ.items():
+        if v is not None:
+            env[k.upper()] = v
+    if _ENV_PATH.exists():
+        for k, v in dotenv_values(_ENV_PATH).items():
+            if v is not None:
+                env[k.upper()] = v
+    return env
+
 
 import boto3  # noqa: E402
 from botocore.exceptions import ClientError  # noqa: E402
 
-RULE_ID = "expire-private-videos-90d"
-PREFIX = "videos/"
-EXPIRE_DAYS = 90
-
-# The merged rule we ensure is present. Uses `Filter` (current API) rather than the
+# The two rules we ensure are present. Uses `Filter` (current API) rather than the
 # deprecated top-level `Prefix`.
-OUR_RULE = {
-    "ID": RULE_ID,
-    "Filter": {"Prefix": PREFIX},
-    "Status": "Enabled",
-    "Expiration": {"Days": EXPIRE_DAYS},
-}
+RULES = [
+    {
+        "ID": "expire-private-videos-90d",
+        "Filter": {"Prefix": "videos/"},
+        "Status": "Enabled",
+        "Expiration": {"Days": 90},
+    },
+    {
+        "ID": "expire-practice-audio-30d",
+        "Filter": {"Prefix": "practice/"},
+        "Status": "Enabled",
+        "Expiration": {"Days": 30},
+    },
+]
+OUR_IDS = {r["ID"] for r in RULES}
 
 
-def _client():
-    region = os.getenv("AWS_REGION") or "us-east-2"
+def _client(env: dict):
+    region = env.get("AWS_REGION") or "us-east-2"
     return boto3.client(
         "s3",
-        aws_access_key_id=os.getenv("AWS_ACCESS_KEY_ID"),
-        aws_secret_access_key=os.getenv("AWS_SECRET_ACCESS_KEY"),
+        aws_access_key_id=env.get("AWS_ACCESS_KEY_ID"),
+        aws_secret_access_key=env.get("AWS_SECRET_ACCESS_KEY"),
         region_name=region,
     )
 
@@ -69,22 +95,35 @@ def _get_existing_rules(s3, bucket):
         raise
 
 
+def merge_rules(existing):
+    """Pure merge: keep every existing rule except previous copies of OUR rules, then
+    append ours. Returns (merged, dropped_ids). Unit-testable without S3."""
+    kept = [r for r in existing if r.get("ID") not in OUR_IDS]
+    dropped = [r.get("ID") for r in existing if r.get("ID") in OUR_IDS]
+    merged = kept + [dict(r) for r in RULES]
+    return merged, dropped
+
+
 def main():
-    parser = argparse.ArgumentParser(description="Merge the 90-day videos/ lifecycle rule into the S3 bucket.")
+    parser = argparse.ArgumentParser(
+        description="Merge the videos/ (90d) + practice/ (30d) lifecycle rules into the S3 bucket."
+    )
     parser.add_argument("--apply", action="store_true", help="Actually write the merged config (default is dry run).")
     args = parser.parse_args()
 
-    bucket = os.getenv("S3_BUCKET_NAME")
+    env = _load_env()
+    bucket = env.get("S3_BUCKET_NAME")
     if not bucket:
-        print("ERROR: S3_BUCKET_NAME not set in .env", file=sys.stderr)
+        print("ERROR: S3_BUCKET_NAME not set in .env/environment", file=sys.stderr)
         sys.exit(1)
-    region = os.getenv("AWS_REGION") or "us-east-2"
+    region = env.get("AWS_REGION") or "us-east-2"
 
-    s3 = _client()
+    s3 = _client(env)
 
     print(f"Bucket : {bucket}")
     print(f"Region : {region}")
-    print(f"Rule   : {RULE_ID}  (prefix='{PREFIX}', expire after {EXPIRE_DAYS} days)")
+    for r in RULES:
+        print(f"Rule   : {r['ID']}  (prefix='{r['Filter']['Prefix']}', expire after {r['Expiration']['Days']} days)")
     print(f"Mode   : {'APPLY' if args.apply else 'DRY RUN (no write)'}")
     print()
 
@@ -93,22 +132,19 @@ def main():
     print(json.dumps(existing, indent=2, default=str) if existing else "(no lifecycle configuration)")
     print()
 
-    # Merge: keep every existing rule except a previous copy of ours; then append ours.
-    kept = [r for r in existing if r.get("ID") != RULE_ID]
-    dropped = len(existing) - len(kept)
+    merged, dropped = merge_rules(existing)
     if dropped:
-        print(f"(replacing existing '{RULE_ID}' rule — idempotent re-run)")
-    merged = kept + [OUR_RULE]
+        print(f"(replacing existing copies of our rules — idempotent re-run: {dropped})")
 
     print("=== AFTER (merged rules to write) ===")
     print(json.dumps(merged, indent=2, default=str))
     print()
 
-    # Safety: we must never drop a rule the user had (other than our own replacement).
-    other_before = sorted(r.get("ID", "") for r in existing if r.get("ID") != RULE_ID)
-    other_after = sorted(r.get("ID", "") for r in merged if r.get("ID") != RULE_ID)
+    # Safety: we must never drop a rule the user had (other than our own replacements).
+    other_before = sorted(r.get("ID", "") for r in existing if r.get("ID") not in OUR_IDS)
+    other_after = sorted(r.get("ID", "") for r in merged if r.get("ID") not in OUR_IDS)
     if other_before != other_after:
-        print("ERROR: refusing to write — a non-'{0}' rule would be lost.".format(RULE_ID), file=sys.stderr)
+        print("ERROR: refusing to write — a rule we don't own would be lost.", file=sys.stderr)
         print(f"  before (other rules): {other_before}", file=sys.stderr)
         print(f"  after  (other rules): {other_after}", file=sys.stderr)
         sys.exit(1)
@@ -123,9 +159,10 @@ def main():
     )
     print("APPLIED. Verifying…")
     verify = _get_existing_rules(s3, bucket)
-    ok = any(r.get("ID") == RULE_ID for r in verify)
+    present = {r.get("ID") for r in verify}
+    ok = OUR_IDS.issubset(present)
     print(json.dumps(verify, indent=2, default=str))
-    print("\nOK — rule present." if ok else "\nWARNING — rule not found after write!")
+    print("\nOK — both rules present." if ok else f"\nWARNING — missing rule(s): {OUR_IDS - present}")
     if not ok:
         sys.exit(1)
 
