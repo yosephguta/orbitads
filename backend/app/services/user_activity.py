@@ -25,8 +25,11 @@ from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession as SQLModelAsyncSession
 
 from app.models.ad_event import AdEvent
+from app.models.dealership_activity import DealershipActivityEvent
 from app.models.listing import Listing
+from app.models.practice import PracticeSession
 from app.models.user import User
+from app.models.video_share import VideoShare
 
 # "posted" = the sum of all three posting channels — the SAME definition the
 # weekly report uses (weekly_report.get_user_weekly_stats), so roster / detail /
@@ -83,6 +86,45 @@ async def last_active(
     return out
 
 
+def _max_dt(a: Optional[datetime], b: Optional[datetime]) -> Optional[datetime]:
+    a = a.replace(tzinfo=None) if (a and a.tzinfo) else a
+    b = b.replace(tzinfo=None) if (b and b.tzinfo) else b
+    if a is None:
+        return b
+    if b is None:
+        return a
+    return a if a >= b else b
+
+
+async def last_active_all_sources(
+    session: SQLModelAsyncSession, user_ids: List[int]
+) -> Dict[int, Optional[datetime]]:
+    """Latest activity per user across ad events, activity events, practice, and shares.
+    This is the canonical multi-source last-active used by both the team roster and the
+    rep-detail header, so they can't diverge (fix for blank rep-page Last active)."""
+    out: Dict[int, Optional[datetime]] = {uid: None for uid in user_ids}
+    if not user_ids:
+        return out
+
+    async def _merge(query):
+        rows = (await session.exec(query)).all()
+        for uid, ts in rows:
+            out[uid] = _max_dt(out.get(uid), ts)
+
+    await _merge(select(AdEvent.user_id, func.max(AdEvent.created_at))
+                 .where(AdEvent.user_id.in_(user_ids)).group_by(AdEvent.user_id))
+    await _merge(select(DealershipActivityEvent.user_id, func.max(DealershipActivityEvent.created_at))
+                 .where(DealershipActivityEvent.user_id.in_(user_ids))
+                 .group_by(DealershipActivityEvent.user_id))
+    await _merge(select(PracticeSession.user_id, func.max(PracticeSession.started_at))
+                 .where(PracticeSession.user_id.in_(user_ids)).group_by(PracticeSession.user_id))
+    await _merge(select(VideoShare.user_id, func.max(VideoShare.created_at))
+                 .where(VideoShare.user_id.in_(user_ids)).group_by(VideoShare.user_id))
+    await _merge(select(VideoShare.user_id, func.max(VideoShare.last_event_at))
+                 .where(VideoShare.user_id.in_(user_ids)).group_by(VideoShare.user_id))
+    return out
+
+
 def mode(values: List[Optional[str]]) -> Optional[str]:
     """Most common non-null value; None if none. Ties resolve to whichever `max`
     picks first — deterministic enough, never crashes."""
@@ -126,7 +168,7 @@ async def get_user_activity(
     """
     uid = user.id
     counts = (await event_counts(session, [uid]))[uid]
-    last = (await last_active(session, [uid]))[uid]
+    last = (await last_active_all_sources(session, [uid]))[uid]
 
     # Favorites = mode of theme/format/voice across this user's 'generated' events.
     gen_rows = (

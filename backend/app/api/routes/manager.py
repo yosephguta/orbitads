@@ -342,7 +342,11 @@ async def team_shares(
                             detail="`since`/`until` must be ISO format.")
     if user_id is not None:
         await _require_member(session, manager.dealership_id, user_id)
-    return await insights.shares_list(session, manager.dealership_id, s, u, user_id=user_id)
+    return await insights.shares_list(
+        session, manager.dealership_id, s, u,
+        user_id=user_id,
+        exclude_summary_user_id=manager.id,
+    )
 
 
 @router.get("/shares/{share_id}/video")

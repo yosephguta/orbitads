@@ -23,6 +23,7 @@ NOTE (datetime): strip tzinfo on every DB-read datetime before math — prod tim
 columns read back aware, dev naive (CLAUDE.md #54/#55/#56).
 """
 import json
+import re
 from datetime import datetime, timedelta
 from typing import Dict, List, Optional
 
@@ -68,12 +69,29 @@ def month_window(now: Optional[datetime] = None) -> tuple:
     return datetime(now.year, now.month, 1), now
 
 
+def _dedup_trim(model: str, trim: str) -> str:
+    """Drop the trim entirely when ALL its tokens already appear in the model (whole-word,
+    case-insensitive). Conservative: if even one trim token is absent from the model the
+    trim is kept as-is, so ambiguous cases are never changed. Never mutates stored data."""
+    if not trim:
+        return trim
+    model_tokens = set(re.findall(r'\w+', model.lower()))
+    trim_tokens = re.findall(r'\w+', trim.lower())
+    if not trim_tokens:
+        return trim
+    if all(t in model_tokens for t in trim_tokens):
+        return ""
+    return trim
+
+
 def _inv_title(inv: DealershipInventory) -> str:
+    make = (inv.make or "").strip().title()
+    trim = _dedup_trim((inv.model or "").strip(), (inv.trim or "").strip())
     parts = [
         str(inv.year or "").strip(),
-        (inv.make or "").strip(),
+        make,
         (inv.model or "").strip(),
-        (inv.trim or "").strip(),
+        trim,
     ]
     return " ".join(p for p in parts if p) or (inv.vin or "Vehicle")
 
@@ -261,30 +279,11 @@ async def _shares_window(session, user_ids: List[int], since, until) -> Dict[int
 
 
 # ── last active across all sources ────────────────────────────
+# Logic lives in user_activity.last_active_all_sources so both the team roster and
+# the rep-detail header use ONE implementation and can't diverge (polish fix #1).
 async def _last_active(session, user_ids: List[int]) -> Dict[int, Optional[datetime]]:
-    """Latest activity per rep across ad events, activity events, practice, and shares."""
-    from app.models.ad_event import AdEvent
-    out: Dict[int, Optional[datetime]] = {uid: None for uid in user_ids}
-    if not user_ids:
-        return out
-
-    async def _merge(query):
-        rows = (await session.exec(query)).all()
-        for uid, ts in rows:
-            out[uid] = _max(out.get(uid), ts)
-
-    await _merge(select(AdEvent.user_id, func.max(AdEvent.created_at))
-                 .where(AdEvent.user_id.in_(user_ids)).group_by(AdEvent.user_id))
-    await _merge(select(DealershipActivityEvent.user_id, func.max(DealershipActivityEvent.created_at))
-                 .where(DealershipActivityEvent.user_id.in_(user_ids))
-                 .group_by(DealershipActivityEvent.user_id))
-    await _merge(select(PracticeSession.user_id, func.max(PracticeSession.started_at))
-                 .where(PracticeSession.user_id.in_(user_ids)).group_by(PracticeSession.user_id))
-    await _merge(select(VideoShare.user_id, func.max(VideoShare.created_at))
-                 .where(VideoShare.user_id.in_(user_ids)).group_by(VideoShare.user_id))
-    await _merge(select(VideoShare.user_id, func.max(VideoShare.last_event_at))
-                 .where(VideoShare.user_id.in_(user_ids)).group_by(VideoShare.user_id))
-    return out
+    from app.services.user_activity import last_active_all_sources
+    return await last_active_all_sources(session, user_ids)
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -474,11 +473,14 @@ async def rep_practice_detail(session, user: User) -> dict:
 # PUBLIC: Videos sent (page 3) — shares across the team
 # ═══════════════════════════════════════════════════════════════
 async def shares_list(session, dealership_id: int, since: datetime, until: datetime,
-                      user_id: Optional[int] = None) -> dict:
+                      user_id: Optional[int] = None,
+                      exclude_summary_user_id: Optional[int] = None) -> dict:
     """
     Every share link from the dealership's team in the window (created_at in window),
     newest first, + a per-rep summary. `user_id` narrows to one rep (used by the rep
-    detail "Videos sent" tab). Shares are scoped via the rep's CURRENT dealership_id.
+    detail "Videos sent" tab). `exclude_summary_user_id` removes a user (the manager)
+    from the per-rep summary tiles only — their share rows remain in the list. Shares
+    are scoped via the rep's CURRENT dealership_id.
     """
     members = await dealership_members(session, dealership_id)
     members_by_id = {u.id: u for u in members}
@@ -542,6 +544,8 @@ async def shares_list(session, dealership_id: int, since: datetime, until: datet
         })
 
     # Per-rep summary (sent / open rate / watch rate), over the same windowed shares.
+    # The manager is excluded from summary tiles (they may have their own shares, but
+    # a manager showing as a "per-rep" row is confusing; their rows stay in the list).
     agg: Dict[int, dict] = {}
     for r in rows_out:
         b = agg.setdefault(r["rep_id"], {"sent": 0, "opened": 0, "watched": 0})
@@ -552,6 +556,8 @@ async def shares_list(session, dealership_id: int, since: datetime, until: datet
             b["watched"] += 1
     per_rep = []
     for uid in user_ids:
+        if exclude_summary_user_id is not None and uid == exclude_summary_user_id:
+            continue
         b = agg.get(uid, {"sent": 0, "opened": 0, "watched": 0})
         rep = members_by_id.get(uid)
         sent = b["sent"]

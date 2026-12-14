@@ -641,9 +641,13 @@ async def admin_team_shares(
     until: Optional[str] = Query(default=None),
     user_id: Optional[int] = Query(default=None),
 ):
-    await _require_dealership(session, dealership_id)
+    dealership = await _require_dealership(session, dealership_id)
     s, u = _parse_insights_window_or_422(since, until)
-    return await _insights.shares_list(session, dealership_id, s, u, user_id=user_id)
+    return await _insights.shares_list(
+        session, dealership_id, s, u,
+        user_id=user_id,
+        exclude_summary_user_id=dealership.manager_user_id,
+    )
 
 
 @router.get("/shares/{share_id}/video")

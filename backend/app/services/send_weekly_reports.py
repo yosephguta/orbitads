@@ -81,9 +81,7 @@ async def _build_stepA_sections(session, dealership, staff, week_start, week_end
                 "progress": rs["overall_progress"],
             })
         rep_rows.sort(key=lambda r: r["sessions"], reverse=True)
-        # Render even if rep_rows is empty-but-addon → the helper returns "" on empty rows,
-        # so with the add-on but no sessions the section is simply omitted (keeps it compact).
-        practice_html = render_practice_section(rep_rows, team_weakest)
+        practice_html = render_practice_section(rep_rows, team_weakest, has_addon=addon["has_addon"])
 
     # Videos sent
     sw = await insights._shares_window(session, user_ids, week_start, week_end)

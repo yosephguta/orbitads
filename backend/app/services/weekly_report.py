@@ -292,11 +292,28 @@ def _fmt_progress(v) -> str:
     return f"<span style='color:{color}'>{arrow} {abs(v):.1f}</span>"
 
 
-def render_practice_section(rep_rows: list, team_weakest) -> str:
+def render_practice_section(rep_rows: list, team_weakest, has_addon: bool = False) -> str:
     """rep_rows: [{name, sessions, level, progress}] (reps who practiced that week).
-    team_weakest: {skill, level} or None."""
+    team_weakest: {skill, level} or None.
+    has_addon: show a placeholder section even when nobody practiced this week."""
+    weakest_note = ""
+    if team_weakest:
+        label = _SKILL_LABELS.get(team_weakest["skill"], team_weakest["skill"])
+        weakest_note = (
+            f"<p style='margin:10px 0 0;font-size:12px;color:#6b7280'>"
+            f"Team's weakest skill: <strong>{label}</strong> ({_fmt_level(team_weakest['level'])})</p>"
+        )
+
     if not rep_rows:
-        return ""
+        if not has_addon:
+            return ""
+        # Add-on is active but nobody practiced this week — show a placeholder row.
+        return f'''
+    <h3 style="color:#374151;margin:24px 0 12px">🎯 Sales Practice</h3>
+    <p style="font-size:13px;color:#6b7280;margin:0 0 8px">No practice sessions this week.</p>
+    {weakest_note}
+'''
+
     body = ""
     for r in rep_rows:
         body += (
@@ -306,13 +323,6 @@ def render_practice_section(rep_rows: list, team_weakest) -> str:
             f"<td style='padding:10px 12px;font-size:13px;text-align:center'>{_fmt_level(r['level'])}</td>"
             f"<td style='padding:10px 12px;font-size:13px;text-align:center'>{_fmt_progress(r['progress'])}</td>"
             "</tr>"
-        )
-    weakest_note = ""
-    if team_weakest:
-        label = _SKILL_LABELS.get(team_weakest["skill"], team_weakest["skill"])
-        weakest_note = (
-            f"<p style='margin:10px 0 0;font-size:12px;color:#6b7280'>"
-            f"Team's weakest skill: <strong>{label}</strong> ({_fmt_level(team_weakest['level'])})</p>"
         )
     return f'''
     <h3 style="color:#374151;margin:24px 0 12px">🎯 Sales Practice</h3>
