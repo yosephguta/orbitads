@@ -46,8 +46,10 @@ from app.models.video_share import VideoShare, VideoShareEvent  # noqa — ensur
 from app.models.appointment_prep import AppointmentPrep  # noqa — ensures table is created (before practice FK)
 from app.models.practice import PracticeSession, PracticeTurn  # noqa — ensures tables are created
 from app.models.dealership_activity import DealershipActivityEvent  # noqa — ensures table is created
+from app.models.app_refresh_token import AppRefreshToken  # noqa — ensures table is created
+from app.models.push_device import PushDevice  # noqa — ensures table is created
 from app.api.routes import auth, jobs, uploads, photos, listings, billing, outros, inventory, shares, share_page
-from app.api.routes import practice, appointment_preps, activity
+from app.api.routes import practice, appointment_preps, activity, devices
 from app.api.routes.dealer_configs import router as dealer_configs_router
 from app.api.routes.saved_scripts import router as saved_scripts_router
 from app.api.routes.admin import router as admin_router
@@ -69,6 +71,7 @@ app.include_router(shares.router,         prefix="/api/v1")  # /api/v1/shares/*
 app.include_router(practice.router,        prefix="/api/v1")  # /api/v1/practice/*
 app.include_router(appointment_preps.router, prefix="/api/v1")  # /api/v1/appointment-preps/*
 app.include_router(activity.router,        prefix="/api/v1")  # /api/v1/dealership/activity
+app.include_router(devices.router,         prefix="/api/v1")  # /api/v1/devices/* (mobile app)
 app.include_router(share_page.router)                        # public /v/* at root (no auth)
 
 @app.get("/health", tags=["infra"])

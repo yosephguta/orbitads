@@ -63,6 +63,12 @@ class UserBase(SQLModel):
     # ── Extension version tracking (backward-compat visibility) ───
     last_extension_version: Optional[str] = Field(default=None, max_length=20)
 
+    # ── Mobile app version tracking (mirrors the extension pattern) ───
+    # Set from X-App-Version / X-App-Platform headers on each authenticated app
+    # request (change-only, best-effort). NULL for extension-only users.
+    last_app_version: Optional[str] = Field(default=None, max_length=20)
+    last_app_platform: Optional[str] = Field(default=None, max_length=20)  # 'ios' | 'android'
+
     # ── Password reset ────────────────────────────────────────────
     password_reset_token: Optional[str] = Field(default=None, max_length=100)
     password_reset_expires_at: Optional[datetime] = Field(default=None)

@@ -4,7 +4,7 @@ import uuid
 from datetime import datetime, timezone, timedelta
 from typing import Annotated, Optional
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, BackgroundTasks, Depends, Form, HTTPException, Query, Request, status
 from fastapi.responses import RedirectResponse
 from fastapi.security import OAuth2PasswordRequestForm
 from pydantic import BaseModel
@@ -25,6 +25,12 @@ from app.models.partial_lead import PartialLead
 from app.services.config_access import _bare_domain, get_config_access
 from app.services.s3 import upload_bytes, create_presigned_download_url, key_exists
 from app.services.email import send_verification_email, send_welcome_email
+from app.services.refresh_token import (
+    issue_refresh_token,
+    revoke_all_for_user,
+    revoke_refresh_token,
+    rotate_refresh_token,
+)
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
@@ -192,6 +198,11 @@ async def verify_email(
 async def login(
     request: Request,
     form: OAuth2PasswordRequestForm = Depends(),
+    # Mobile app opt-in. When `client == "app"`, the response ADDS a refresh token;
+    # without it the response is byte-for-byte what the extension/website already get
+    # (API-versioning rule). `device_label` is an optional human label ("iPhone").
+    client: Optional[str] = Form(default=None),
+    device_label: Optional[str] = Form(default=None),
     session: SQLModelAsyncSession = Depends(get_session),
 ):
     result = await session.exec(select(User).where(User.email == form.username))
@@ -218,7 +229,74 @@ async def login(
         )
 
     token = create_access_token(user_id=user.id)
-    return {"access_token": token, "token_type": "bearer"}
+    response = {"access_token": token, "token_type": "bearer"}
+
+    # App clients get a long-lived, rotating refresh token in addition to the normal
+    # 24h access token. The access token's lifetime is unchanged for every client.
+    if client == "app":
+        raw_refresh, row = await issue_refresh_token(session, user.id, device_label)
+        response["refresh_token"] = raw_refresh
+        response["refresh_token_expires_at"] = row.expires_at.isoformat()
+
+    return response
+
+
+# ── Refresh / logout (mobile app) ─────────────────────────────
+class RefreshRequest(BaseModel):
+    refresh_token: str
+
+
+class LogoutRequest(BaseModel):
+    refresh_token: str
+    push_token: Optional[str] = None
+
+
+@router.post("/refresh")
+@limiter.limit("30/minute")
+async def refresh_token(
+    request: Request,
+    payload: RefreshRequest,
+    session: SQLModelAsyncSession = Depends(get_session),
+):
+    """
+    Exchange a valid refresh token for a new access token AND a new refresh token
+    (rotation). A reused (already-rotated) or revoked token revokes the whole chain
+    and 401s — the app then sends the rep back to Login.
+    """
+    result, reason = await rotate_refresh_token(session, payload.refresh_token)
+    if result is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired refresh token. Please log in again.",
+        )
+    user_id, new_raw, new_row = result
+    access = create_access_token(user_id=user_id)
+    return {
+        "access_token": access,
+        "token_type": "bearer",
+        "refresh_token": new_raw,
+        "refresh_token_expires_at": new_row.expires_at.isoformat(),
+    }
+
+
+@router.post("/logout")
+@limiter.limit("30/minute")
+async def logout(
+    request: Request,
+    payload: LogoutRequest,
+    session: SQLModelAsyncSession = Depends(get_session),
+):
+    """
+    Revoke a refresh token (sign-out). No auth header required — the refresh token
+    itself is the credential, so this works even after the access token has expired.
+    If a push token is passed, deregister (disable) it too. Always returns success
+    (idempotent; never leaks whether the token existed).
+    """
+    await revoke_refresh_token(session, payload.refresh_token)
+    if payload.push_token:
+        from app.services.push import disable_push_token
+        await disable_push_token(session, payload.push_token.strip())
+    return {"message": "Logged out."}
 
 
 # ── Password reset ────────────────────────────────────────────
@@ -324,6 +402,12 @@ async def reset_password(
     session.add(user)
     await session.commit()
 
+    # A password reset invalidates every app session: revoke all of the user's
+    # refresh tokens so a lost/stolen phone's long-lived session dies here. The
+    # extension is unaffected (it holds no refresh token; its 24h JWT still works
+    # until it expires — unchanged prior behavior).
+    await revoke_all_for_user(session, user.id)
+
     return {"message": "Password reset successfully. You can now log in."}
 
 
@@ -361,6 +445,7 @@ async def contact_support(
                 <p><strong>Dealership:</strong> {current_user.dealership_name or 'N/A'}</p>
                 <p><strong>Plan:</strong> {current_user.purchased_plan or current_user.subscription_status}</p>
                 <p><strong>Extension version:</strong> {current_user.last_extension_version or 'Unknown'}</p>
+                <p><strong>App version:</strong> {(current_user.last_app_version + ' (' + current_user.last_app_platform + ')') if current_user.last_app_version else 'None'}</p>
                 <hr>
                 <p><strong>Subject:</strong> {payload.subject}</p>
                 <p><strong>Message:</strong></p>

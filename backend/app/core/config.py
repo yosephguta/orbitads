@@ -90,6 +90,13 @@ class Settings(BaseSettings):
     # returns 503. Never add this to PRICE_MAP — 'practice' is not a plan.
     stripe_price_practice: str = ''    # DealersOrbit Practice add-on
 
+    # ── Expo push (mobile app, phase 1) ───────────────────────────
+    # Access token for Expo's "enhanced security for push" (sent as a Bearer header
+    # to exp.host). OPTIONAL (default empty) so prod boots before it's set — when
+    # empty, send_push() logs and skips, never crashes. Yoseph adds EXPO_ACCESS_TOKEN
+    # to prod .env once Expo is configured (app phase 1, S3).
+    expo_access_token: str = ""
+
     # ── CORS ──────────────────────────────────────────────────
     # Which frontend URLs are allowed to talk to this backend
     allowed_origins: list[str] = [

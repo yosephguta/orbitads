@@ -524,6 +524,59 @@ async def user_activity(
     return await get_user_activity(session, target, since_dt, until_dt)
 
 
+# ── Admin test push (app phase 1) ─────────────────────────────
+@router.post("/users/{user_id}/test-push")
+async def admin_test_push(
+    user_id: int,
+    session: Annotated[SQLModelAsyncSession, Depends(get_session)],
+    _admin: Annotated[User, Depends(get_current_admin)],
+):
+    """
+    Send a test push to all of a user's registered devices and return per-device
+    results. Exercises app/services/push.py end to end. Admin only. (Share events
+    are NOT wired to push yet — that's phase 3.)
+    """
+    from app.core.config import get_settings as _get_settings
+    from app.models.push_device import PushDevice
+    from app.services.push import send_push
+
+    target = await session.get(User, user_id)
+    if not target:
+        raise HTTPException(status_code=404, detail="User not found.")
+
+    devices = (await session.exec(
+        select(PushDevice).where(
+            PushDevice.user_id == user_id,
+            PushDevice.disabled_at.is_(None),
+        )
+    )).all()
+    configured = bool(_get_settings().expo_access_token)
+
+    if not devices:
+        return {
+            "user_id": user_id,
+            "configured": configured,
+            "device_count": 0,
+            "results": [],
+            "message": "No registered devices for this user.",
+        }
+
+    results = await send_push(
+        [user_id],
+        "Test from DealersOrbit",
+        "This is a test notification.",
+        {"type": "test"},
+    )
+    return {
+        "user_id": user_id,
+        "configured": configured,
+        "device_count": len(devices),
+        "results": results,
+        "message": ("Push sent." if configured
+                    else "EXPO_ACCESS_TOKEN not configured — nothing was sent."),
+    }
+
+
 # ══════════════════════════════════════════════════════════════
 # PART 3
 # ══════════════════════════════════════════════════════════════
@@ -641,12 +694,17 @@ async def admin_team_shares(
     until: Optional[str] = Query(default=None),
     user_id: Optional[int] = Query(default=None),
 ):
-    dealership = await _require_dealership(session, dealership_id)
+    await _require_dealership(session, dealership_id)
     s, u = _parse_insights_window_or_422(since, until)
+    # Exclude the manager from the per-rep summary tiles by ROLE (role='manager' in
+    # this dealership), not by dealerships.manager_user_id — the store-review
+    # dealership intentionally leaves manager_user_id empty, and the user side is the
+    # source of truth (matches admin_team_roster / admin_practice_overview).
+    exclude = await _dealership_manager_id(session, dealership_id)
     return await _insights.shares_list(
         session, dealership_id, s, u,
         user_id=user_id,
-        exclude_summary_user_id=dealership.manager_user_id,
+        exclude_summary_user_id=exclude,
     )
 
 

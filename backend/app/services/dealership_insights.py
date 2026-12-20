@@ -69,6 +69,29 @@ def month_window(now: Optional[datetime] = None) -> tuple:
     return datetime(now.year, now.month, 1), now
 
 
+# Brands stored lowercase that must render all-caps, not Title-case ("bmw" → "BMW",
+# not "Bmw"). Keyed by the lowercase form. A make with ANY capital letter already in
+# it is trusted as stored (so a correctly-stored "BMW" is never mangled to "Bmw").
+_ALLCAPS_MAKES = {"bmw": "BMW", "gmc": "GMC", "ram": "RAM", "mini": "MINI", "fiat": "FIAT"}
+
+
+def _case_make(make: Optional[str]) -> str:
+    """Normalize a car make's casing WITHOUT ever downcasing a stored capital.
+
+    - empty → ""
+    - any uppercase letter already present → returned exactly as stored
+      (fixes `.title()` turning "BMW"→"Bmw", "GMC"→"Gmc"; also keeps "McLaren").
+    - entirely lowercase → the all-caps map when known (bmw/gmc/ram/mini/fiat),
+      otherwise title case ("kia"→"Kia", "chevrolet"→"Chevrolet").
+    """
+    make = (make or "").strip()
+    if not make:
+        return ""
+    if make != make.lower():      # has at least one capital → trust it
+        return make
+    return _ALLCAPS_MAKES.get(make, make.title())
+
+
 def _dedup_trim(model: str, trim: str) -> str:
     """Drop the trim entirely when ALL its tokens already appear in the model (whole-word,
     case-insensitive). Conservative: if even one trim token is absent from the model the
@@ -85,7 +108,7 @@ def _dedup_trim(model: str, trim: str) -> str:
 
 
 def _inv_title(inv: DealershipInventory) -> str:
-    make = (inv.make or "").strip().title()
+    make = _case_make(inv.make)
     trim = _dedup_trim((inv.model or "").strip(), (inv.trim or "").strip())
     parts = [
         str(inv.year or "").strip(),
@@ -595,7 +618,7 @@ async def _share_vehicle_titles(session, shares) -> Dict[int, str]:
             vd = {}
         parts = [
             str(vd.get("year") or "").strip(),
-            (vd.get("make") or "").title().strip(),
+            _case_make(vd.get("make")),   # same casing rule as _inv_title (no "BMW"→"Bmw")
             (vd.get("model") or "").strip(),
             (vd.get("trim") or "").strip(),
         ]

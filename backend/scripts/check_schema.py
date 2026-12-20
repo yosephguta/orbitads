@@ -58,6 +58,8 @@ from app.models.video_share import VideoShare, VideoShareEvent  # noqa
 from app.models.appointment_prep import AppointmentPrep  # noqa
 from app.models.practice import PracticeSession, PracticeTurn  # noqa
 from app.models.dealership_activity import DealershipActivityEvent  # noqa
+from app.models.app_refresh_token import AppRefreshToken  # noqa
+from app.models.push_device import PushDevice  # noqa
 
 # SQLAlchemy type name → acceptable PostgreSQL information_schema data_type values.
 # A DB type NOT in the acceptable set emits WARN (never FAIL — type mismatches

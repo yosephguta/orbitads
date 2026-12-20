@@ -123,17 +123,34 @@ async def get_current_user(
             detail="User not found.",
         )
 
-    # Capture extension version for visibility (non-blocking, best effort).
-    # Only writes when the version actually changes, so this isn't a write on
-    # every request. Wrapped so a DB hiccup never blocks an authenticated call.
+    # Capture extension/app version for visibility (non-blocking, best effort).
+    # Only writes when a value actually changes, so this isn't a write on every
+    # request. The app sends X-App-Version/X-App-Platform; the extension sends
+    # X-Extension-Version. Each client sends only its own headers, so the other
+    # columns simply stay NULL. Wrapped so a DB hiccup never blocks the call.
     try:
+        changed = False
+
         ext_version = request.headers.get("X-Extension-Version")
         if ext_version and user.last_extension_version != ext_version:
             user.last_extension_version = ext_version
+            changed = True
+
+        app_version = request.headers.get("X-App-Version")
+        if app_version and user.last_app_version != app_version:
+            user.last_app_version = app_version
+            changed = True
+
+        app_platform = request.headers.get("X-App-Platform")
+        if app_platform and user.last_app_platform != app_platform:
+            user.last_app_platform = app_platform
+            changed = True
+
+        if changed:
             session.add(user)
             await session.commit()
     except Exception as e:  # noqa: BLE001
-        print(f"Failed to record extension version: {e}")
+        print(f"Failed to record client version: {e}")
 
     return user
 

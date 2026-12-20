@@ -250,6 +250,11 @@ async def get_user_activity(
         "role": user.role,
         "dealership_id": user.dealership_id,
         "last_active": last,
+        # Client version visibility (admin detail page shows these). NULL where the
+        # user hasn't used that client yet.
+        "last_extension_version": user.last_extension_version,
+        "last_app_version": user.last_app_version,
+        "last_app_platform": user.last_app_platform,
         "generated": counts["generated"],
         "posted": counts["posted"],
         "sold": counts["sold"],
