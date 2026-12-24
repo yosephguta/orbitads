@@ -27,13 +27,16 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from sqlalchemy.exc import IntegrityError
 
 from app.core.database import get_session
-from app.core.dealership_access import require_dealership_member
+from app.core.dealership_access import require_dealership_member, require_inventory_manager
+from app.models.dealership import Dealership
 from app.models.dealership_inventory import (
     DealershipInventory,
     DealershipInventoryRead,
 )
 from app.models.inventory_highlights import InventoryHighlights
+from app.models.inventory_import import InventoryImport
 from app.services import highlights as highlights_svc
+from app.services import inventory_import as imp
 from app.services.activity_log import log_activity
 from app.services.alternatives import find_alternatives
 from app.services.body_style import normalize_body_style
@@ -65,6 +68,8 @@ class InventoryVehicleIn(BaseModel):
     listing_url: Optional[str] = None
     photo_urls: Optional[List[str]] = None
     carfax_url: Optional[str] = None
+    # Additive (phase 2): a page sync may now carry the card's price lines.
+    price_lines: Optional[List[dict]] = None
 
 
 class InventorySyncIn(BaseModel):
@@ -136,65 +141,26 @@ def _host_of(url) -> Optional[str]:
     return _bare_domain(url)
 
 
-# ── NHTSA background fill ──────────────────────────────────────
-async def _nhtsa_fill_inventory(row_ids: List[int]) -> None:
-    """
-    Decode each row's VIN and fill the NHTSA-derived fields. Runs after the sync
-    response is sent. Fresh session per row (pipeline pattern). Failures are
-    logged, never raised.
-    """
-    from app.core.database import AsyncSessionLocal
-
-    for rid in row_ids:
-        try:
-            async with AsyncSessionLocal() as session:
-                row = await session.get(DealershipInventory, rid)
-                if not row or row.vehicle_data is not None:
-                    continue
-                vin = row.vin
-
-            vd = await decode_vin(vin)
-
-            async with AsyncSessionLocal() as session:
-                row = await session.get(DealershipInventory, rid)
-                if not row:
-                    continue
-                # These come only from NHTSA — set when present, don't clobber.
-                row.body_style = vd.get("body_style") or row.body_style
-                # Keep body_class in sync whenever body_style is (re)written.
-                row.body_class = normalize_body_style(row.body_style)
-                row.drivetrain = vd.get("drivetrain") or row.drivetrain
-                row.fuel_type = vd.get("fuel_type") or row.fuel_type
-                row.engine = vd.get("engine") or row.engine
-                # year/make/model/trim only where still NULL (card value wins).
-                if row.year is None and vd.get("year"):
-                    try:
-                        row.year = int(vd["year"])
-                    except (ValueError, TypeError):
-                        pass
-                if row.make is None and vd.get("make"):
-                    row.make = vd["make"]
-                if row.model is None and vd.get("model"):
-                    row.model = vd["model"]
-                if row.trim is None and vd.get("trim"):
-                    row.trim = vd["trim"]
-                row.vehicle_data = json.dumps(vd)
-                row.updated_at = datetime.utcnow()
-                session.add(row)
-                await session.commit()
-        except Exception as e:  # noqa: BLE001
-            print(f"[inventory NHTSA fill] row {rid}: {e}")
+# NHTSA background fill moved to app.services.inventory_import.nhtsa_fill_inventory
+# (shared by /sync and every import source). decode_vin/normalize_body_style are
+# still used by the service, not here.
 
 
 # ── POST /sync ─────────────────────────────────────────────────
+# Thin wrapper over the one import service (phase 2): a single page-sync batch,
+# source='page_sync', never complete, never removes. Manager/admin only now
+# (reps lost inventory write access in phase 2) — require_inventory_manager.
 @router.post("/sync")
 async def sync_inventory(
     payload: InventorySyncIn,
     background_tasks: BackgroundTasks,
-    current_user=Depends(require_dealership_member),
+    current_user=Depends(require_inventory_manager),
     session: AsyncSession = Depends(get_session),
 ):
     did = current_user.dealership_id
+    dealership = await session.get(Dealership, did)
+    if dealership is None:
+        raise HTTPException(status_code=404, detail="Dealership not found.")
 
     if len(payload.vehicles) > MAX_VEHICLES_PER_SYNC:
         raise HTTPException(
@@ -216,189 +182,66 @@ async def sync_inventory(
             detail={"code": "DOMAIN_NOT_ALLOWED", "domain": page_host},
         )
 
-    received = len(payload.vehicles)
-    skipped: List[dict] = []
+    # Open a page_sync import, apply one batch, finish incomplete (add/update only).
     now = datetime.utcnow()
+    rec = InventoryImport(
+        dealership_id=did, source="page_sync", started_by=current_user.id,
+        started_at=now, status="in_progress",
+    )
+    session.add(rec)
+    await session.commit()
+    await session.refresh(rec)
 
-    # First pass: validate + dedup within the batch, collect clean VINs.
-    to_process = []  # (vin, vehicle_in)
-    seen_vins = set()
-    for v in payload.vehicles:
-        vin = _clean_vin(v.vin)
-        if not vin:
-            skipped.append({"vin": (str(v.vin)[:32] if v.vin else ""), "reason": "invalid VIN"})
-            continue
-        if vin in seen_vins:
-            skipped.append({"vin": vin, "reason": "duplicate VIN in batch"})
-            continue
-        # Per-vehicle listing_url domain check → skip (not 403) on mismatch.
-        if v.listing_url:
-            lhost = _host_of(v.listing_url)
-            if not lhost or lhost not in allowed_bare:
-                skipped.append({"vin": vin, "reason": "listing_url domain not allowed"})
-                continue
-        seen_vins.add(vin)
-        to_process.append((vin, v))
+    vehicles = [v.model_dump() for v in payload.vehicles]
+    res = await imp.apply_batch(
+        session, dealership, vehicles, rec.id, current_user.id, "page_sync",
+        allowed_bare=allowed_bare, host_of=_host_of,
+    )
+    rec.received += res["received"]
+    rec.created += res["created"]
+    rec.updated += res["updated"]
+    rec.reactivated += res["reactivated"]
+    rec.skipped += len(res["skipped"])
+    session.add(rec)
+    await session.commit()
+    await imp.finish_import(session, rec, dealership, complete=False)
 
-    created = 0
-    updated = 0
-    upserted_rows: List[DealershipInventory] = []
+    if res["row_ids"]:
+        background_tasks.add_task(imp.nhtsa_fill_inventory, res["row_ids"])
 
-    if to_process:
-        # Fetch existing rows for this dealership + these VINs in one query.
-        clean_vins = [vin for vin, _ in to_process]
-        existing_rows = (await session.exec(
-            select(DealershipInventory).where(
-                DealershipInventory.dealership_id == did,
-                DealershipInventory.vin.in_(clean_vins),
-            )
-        )).all()
-        existing_by_vin = {r.vin: r for r in existing_rows}
-
-        for vin, v in to_process:
-            incoming = {
-                "stock_number": v.stock_number or None,
-                "condition": _norm_condition(v.condition),
-                "year": v.year,
-                "make": v.make or None,
-                "model": v.model or None,
-                "trim": v.trim or None,
-                "price": _parse_int(v.price),
-                "mileage": _parse_int(v.mileage),
-                "exterior_color": v.exterior_color or None,
-                "interior_color": v.interior_color or None,
-                "listing_url": _strip_url(v.listing_url),
-                "carfax_url": _strip_url(v.carfax_url),
-            }
-            # photo_urls: only treat a non-empty list as a value to store.
-            photos_json = (
-                json.dumps(v.photo_urls)
-                if v.photo_urls else None
-            )
-
-            row = existing_by_vin.get(vin)
-            if row is None:
-                row = DealershipInventory(
-                    dealership_id=did,
-                    vin=vin,
-                    source="extension_sync",
-                    status="active",
-                    synced_by_user_id=current_user.id,
-                    first_seen_at=now,
-                    last_seen_at=now,
-                    created_at=now,
-                    updated_at=now,
-                    photo_urls=photos_json,
-                    **incoming,
-                )
-                session.add(row)
-                existing_by_vin[vin] = row
-                created += 1
-            else:
-                # Update only fields whose incoming value is non-null.
-                for field, val in incoming.items():
-                    if val is not None:
-                        setattr(row, field, val)
-                if photos_json is not None:
-                    row.photo_urls = photos_json
-                row.last_seen_at = now
-                row.updated_at = now
-                row.synced_by_user_id = current_user.id
-                if row.status == "removed":
-                    row.status = "active"
-                    row.removed_at = None
-                session.add(row)
-                updated += 1
-            upserted_rows.append(row)
-
-        await session.commit()
-
-    # Rows still missing an NHTSA decode → fill in the background.
-    nhtsa_ids = [r.id for r in upserted_rows if r.vehicle_data is None and r.id is not None]
-    if nhtsa_ids:
-        background_tasks.add_task(_nhtsa_fill_inventory, nhtsa_ids)
-
+    # Backward-compatible shape (+ additive reactivated).
     return {
-        "received": received,
-        "created": created,
-        "updated": updated,
-        "skipped": skipped,
+        "received": res["received"],
+        "created": res["created"],
+        "updated": res["updated"],
+        "reactivated": res["reactivated"],
+        "skipped": res["skipped"],
     }
 
 
 # ── GET / (list / search) ──────────────────────────────────────
+# status (phase 2): 'active' | 'sold' | 'all' | (omitted → default). The default
+# shows active + cars sold within 60 days; an exact stock#/VIN match also surfaces
+# older sold cars. Items carry status/sold_at/msrp/price_lines/window_sticker_url/
+# carfax_url; the response includes inventory_updated_at. Reps may read (sold
+# badge is a client concern). Search/visibility live in inventory_import.query_inventory.
 @router.get("")
 async def list_inventory(
     current_user=Depends(require_dealership_member),
     session: AsyncSession = Depends(get_session),
     q: Optional[str] = Query(default=None),
     condition: Optional[str] = Query(default=None),
-    status_param: str = Query(default="active", alias="status"),
+    status_param: Optional[str] = Query(default=None, alias="status"),
     limit: int = Query(default=50),
     offset: int = Query(default=0),
 ):
     did = current_user.dealership_id
-    limit = min(max(limit, 1), 100)
-    offset = max(offset, 0)
+    dealership = await session.get(Dealership, did)
 
-    filters = [DealershipInventory.dealership_id == did]
-    if status_param:
-        filters.append(DealershipInventory.status == status_param)
-    if condition:
-        nc = _norm_condition(condition)
-        if nc:
-            filters.append(DealershipInventory.condition == nc)
-
-    rank_expr = None
-    if q and q.strip():
-        qs = q.strip()
-        qup = qs.upper()
-        matchers = []
-        rank_whens = []
-
-        # 1) exact stock number
-        stock_match = func.upper(func.coalesce(DealershipInventory.stock_number, "")) == qup
-        matchers.append(stock_match)
-        rank_whens.append((stock_match, 0))
-
-        # 2) VIN: full match or suffix of >= 6 chars
-        if re.match(r"^[A-HJ-NPR-Z0-9]+$", qup) and len(qup) >= 6:
-            vin_match = func.upper(DealershipInventory.vin).like(f"%{qup}")
-            matchers.append(vin_match)
-            rank_whens.append((vin_match, 1))
-
-        # 3) keyword ILIKE across year/make/model/trim — every term must match
-        terms = qs.split()
-        if terms:
-            haystack = func.concat_ws(
-                " ",
-                func.cast(DealershipInventory.year, sa.String),
-                DealershipInventory.make,
-                DealershipInventory.model,
-                DealershipInventory.trim,
-            )
-            kw_match = and_(*[haystack.ilike(f"%{t}%") for t in terms])
-            matchers.append(kw_match)
-            rank_whens.append((kw_match, 2))
-
-        filters.append(or_(*matchers))
-        rank_expr = case(*rank_whens, else_=3)
-
-    # total (count of the filtered set)
-    total = (await session.exec(
-        select(func.count()).select_from(DealershipInventory).where(*filters)
-    )).one()
-
-    # page of rows
-    stmt = select(DealershipInventory).where(*filters)
-    if rank_expr is not None:
-        stmt = stmt.order_by(rank_expr, DealershipInventory.last_seen_at.desc())
-    else:
-        stmt = stmt.order_by(DealershipInventory.last_seen_at.desc())
-    stmt = stmt.offset(offset).limit(limit)
-
-    rows = (await session.exec(stmt)).all()
-    items = [DealershipInventoryRead.model_validate(r) for r in rows]
+    rows, total = await imp.query_inventory(
+        session, did, q, condition, status_param, limit, offset
+    )
+    items = [imp.item_dict(dealership, r) for r in rows]
 
     # Activity: a search (with a query) — collapse rapid keystrokes into one row
     # per 10s, storing the latest query + result count (not every keystroke).
@@ -408,11 +251,15 @@ async def list_inventory(
             meta={"q": q.strip()[:100], "result_count": int(total)},
             collapse_seconds=10,
         )
-    return {"items": items, "total": total}
+    return {
+        "items": items, "total": total,
+        "inventory_updated_at": dealership.inventory_updated_at.isoformat()
+        if dealership and dealership.inventory_updated_at else None,
+    }
 
 
 # ── GET /{id} ──────────────────────────────────────────────────
-@router.get("/{inventory_id}", response_model=DealershipInventoryRead)
+@router.get("/{inventory_id}")
 async def get_inventory_item(
     inventory_id: int,
     current_user=Depends(require_dealership_member),
@@ -424,8 +271,9 @@ async def get_inventory_item(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Inventory item not found.",
         )
+    dealership = await session.get(Dealership, current_user.dealership_id)
     await log_activity(current_user, "car_detail_open", inventory_id=row.id)
-    return row
+    return imp.item_dict(dealership, row)
 
 
 # ── PUT /{id}/specs ────────────────────────────────────────────

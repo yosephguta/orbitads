@@ -47,6 +47,9 @@ from app.models.dealer_platform_domain import DealerPlatformDomain  # noqa
 from app.models.dealership import Dealership  # noqa
 from app.models.dealership_inventory import DealershipInventory  # noqa
 from app.models.inventory_highlights import InventoryHighlights  # noqa
+from app.models.inventory_import import InventoryImport  # noqa
+from app.models.price_label_rule import DealershipPriceLabelRule  # noqa
+from app.models.inventory_csv_mapping import InventoryCsvMapping  # noqa
 from app.models.job import Job  # noqa
 from app.models.listing import Listing  # noqa
 from app.models.outro_video import OutroVideo  # noqa

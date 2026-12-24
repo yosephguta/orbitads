@@ -35,8 +35,11 @@ app.add_middleware(
 from app.models.ad_event import AdEvent  # noqa — ensures table is created
 from app.models.api_usage import ApiUsage  # noqa — ensures table is created
 from app.models.dealership import Dealership  # noqa — ensures table is created
+from app.models.inventory_import import InventoryImport  # noqa — ensures table is created (before dealership_inventory FK)
 from app.models.dealership_inventory import DealershipInventory  # noqa — ensures table is created
 from app.models.inventory_highlights import InventoryHighlights  # noqa — ensures table is created
+from app.models.price_label_rule import DealershipPriceLabelRule  # noqa — ensures table is created
+from app.models.inventory_csv_mapping import InventoryCsvMapping  # noqa — ensures table is created
 from app.models.dealer_platform import DealerPlatform  # noqa — ensures table is created
 from app.models.dealer_platform_domain import DealerPlatformDomain  # noqa — ensures table is created
 from app.models.blocked_photo_host import BlockedPhotoHost  # noqa — ensures table is created
@@ -50,6 +53,7 @@ from app.models.app_refresh_token import AppRefreshToken  # noqa — ensures tab
 from app.models.push_device import PushDevice  # noqa — ensures table is created
 from app.api.routes import auth, jobs, uploads, photos, listings, billing, outros, inventory, shares, share_page
 from app.api.routes import practice, appointment_preps, activity, devices
+from app.api.routes import inventory_imports
 from app.api.routes.dealer_configs import router as dealer_configs_router
 from app.api.routes.saved_scripts import router as saved_scripts_router
 from app.api.routes.admin import router as admin_router
@@ -62,6 +66,10 @@ app.include_router(photos.router,         prefix="/api/v1")
 app.include_router(listings.router,       prefix="/api/v1")
 app.include_router(billing.router,        prefix="/api/v1")
 app.include_router(outros.router,         prefix="/api/v1")
+# Phase-2 manager inventory routes BEFORE inventory.router so literal paths
+# (/imports, /price-labels, /csv/*) win over inventory's /{inventory_id}.
+app.include_router(inventory_imports.router,       prefix="/api/v1")
+app.include_router(inventory_imports.admin_router, prefix="/api/v1")
 app.include_router(inventory.router,       prefix="/api/v1")
 app.include_router(dealer_configs_router, prefix="/api/v1")
 app.include_router(saved_scripts_router,  prefix="/api/v1")

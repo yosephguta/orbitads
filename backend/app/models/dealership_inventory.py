@@ -63,7 +63,18 @@ class DealershipInventory(SQLModel, table=True):
     interior_color: Optional[str] = Field(default=None, max_length=50)
 
     mileage:        Optional[int] = Field(default=None)  # whole miles
-    price:          Optional[int] = Field(default=None)  # whole dollars, final advertised price
+    price:          Optional[int] = Field(default=None)  # whole dollars, APPROVED advertised price
+    msrp:           Optional[int] = Field(default=None)  # whole dollars, MSRP when the source shows it
+
+    # ── Pricing lines (phase 2) ────────────────────────────────────────────────
+    # price_lines_json: JSON array of every price line the source shows, in display
+    #   order: [{"label": "MSRP", "amount": 23725, "kind": "msrp"}, ...].
+    #   kind ∈ msrp|discount|rebate|fee|conditional|final|unknown. `price` (above)
+    #   is the one approved advertised line — NEVER computed by subtracting these.
+    price_lines_json: Optional[str] = Field(default=None, sa_column=Column(Text))
+    # raw_json: the source's full row / card blob, kept so later features (days in
+    #   stock, certified, options) don't need a re-import.
+    raw_json:         Optional[str] = Field(default=None, sa_column=Column(Text))
 
     listing_url:    Optional[str] = Field(default=None, max_length=2048)  # query string + fragment stripped (bug #65)
     photo_urls:     Optional[str] = Field(default=None, sa_column=Column(Text))  # JSON array string (listings convention)
@@ -77,9 +88,16 @@ class DealershipInventory(SQLModel, table=True):
     status:         str           = Field(
         default='active', max_length=20,
         sa_column_kwargs={'server_default': 'active'},
-    )  # 'active' | 'removed'
+    )  # 'active' | 'sold'  (legacy 'removed' migrated to 'sold' in phase 2)
+    # Set only when a COMPLETE full-scan/CSV import marks a car sold (after
+    # manager/admin confirm) or a manual action. sold_reason ∈
+    # missing_from_full_scan | missing_from_csv | feed_sold_flag | manual.
+    sold_at:        Optional[datetime] = Field(default=None)
+    sold_reason:    Optional[str] = Field(default=None, max_length=30)
 
     synced_by_user_id: Optional[int] = Field(default=None, foreign_key='users.id')
+    # The import run that last touched this row (phase 2).
+    last_import_id: Optional[int] = Field(default=None, foreign_key='inventory_imports.id')
 
     first_seen_at:  datetime = Field(
         default_factory=datetime.utcnow,
@@ -123,12 +141,17 @@ class DealershipInventoryRead(SQLModel):
     interior_color: Optional[str]
     mileage: Optional[int]
     price: Optional[int]
+    msrp: Optional[int]
+    price_lines_json: Optional[str]
     listing_url: Optional[str]
     photo_urls: Optional[str]
     carfax_url: Optional[str]
     vehicle_data: Optional[str]
     source: str
     status: str
+    sold_at: Optional[datetime]
+    sold_reason: Optional[str]
+    last_import_id: Optional[int]
     synced_by_user_id: Optional[int]
     first_seen_at: datetime
     last_seen_at: datetime

@@ -184,6 +184,10 @@ async def create_session(
     row = await _load_car(session, inventory_id, current_user.dealership_id)
     if inventory_id is not None and row is None:
         raise HTTPException(404, detail="Inventory item not found.")
+    # A sold car can't be practiced (phase 2) — the picker hides them, but reject
+    # here too (a prep's car may have sold since).
+    if row is not None and row.status != "active":
+        raise HTTPException(422, detail={"code": "CAR_SOLD"})
 
     language = current_user.highlights_language if current_user.highlights_language in ("en", "es") else "en"
     car_context, dq = P.build_car_context(row)
