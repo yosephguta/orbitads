@@ -11,12 +11,11 @@
 #   - one import service + import/CSV/price-label/sticker endpoints; /sync is now
 #     manager/admin-only and a thin wrapper over the import service
 #
-# ⚠️  This script is written in S1 and is meant to run at the S4 release. Before
-#     S4, APPEND the later sessions' one-offs here IN ORDER, each BEFORE the
-#     restart:
-#       - S2: the JBA config pagination + card price-line/carfax selectors one-off
-#             (e.g. scripts/update_jba_card_price_selector.py style)
-#       - S4: migrate for jobs.inventory_id (make-a-video-from-inventory link)
+# ⚠️  This script runs at the S4 release. The S2 + S4 one-offs are now wired in
+#     below (each respects --dry-run), IN ORDER, all BEFORE the restart:
+#       - S1: migrate_phase2_inventory       (columns + 3 tables + removed→sold)
+#       - S4: migrate_s4_jobs_inventory      (jobs.inventory_id — make-a-video link)
+#       - S2: update_jba_inventory_config    (JBA pagination + card price-line/carfax)
 #     Re-run the "Before any push" audit at S4 and list every migration/one-off.
 #
 # Run from EC2: ssh -i ~/.ssh/orbitads-key.pem ubuntu@50.19.170.160
@@ -56,8 +55,8 @@ echo ""
 
 cd "$BACKEND_DIR"
 
-# ── Step 1: inventory schema migration ──────────────────────────────────────
-echo ">> Step 1: migrate_phase2_inventory"
+# ── Step 1: inventory schema migration (S1) ─────────────────────────────────
+echo ">> Step 1: migrate_phase2_inventory (S1)"
 if $DRY_RUN; then
   $PYTHON -m scripts.migrate_phase2_inventory --dry-run
 else
@@ -65,9 +64,23 @@ else
 fi
 echo ""
 
-# ── (S2/S4) APPEND later one-offs HERE, before the restart. e.g.:
-#   $PYTHON -m scripts.update_jba_card_price_selector --apply
-#   $PYTHON -m scripts.migrate_jobs_inventory_id
+# ── Step 1b: jobs.inventory_id migration (S4) — after S1 (needs the FK target) ─
+echo ">> Step 1b: migrate_s4_jobs_inventory (S4 — jobs.inventory_id)"
+if $DRY_RUN; then
+  $PYTHON -m scripts.migrate_s4_jobs_inventory --dry-run
+else
+  $PYTHON -m scripts.migrate_s4_jobs_inventory
+fi
+echo ""
+
+# ── Step 1c: JBA dealer-config one-off (S2 — pagination + price-line/carfax) ──
+echo ">> Step 1c: update_jba_inventory_config (S2)"
+if $DRY_RUN; then
+  $PYTHON -m scripts.update_jba_inventory_config         # dry-run default (prints diff)
+else
+  $PYTHON -m scripts.update_jba_inventory_config --apply
+fi
+echo ""
 
 if $DRY_RUN; then
   echo "=============================="
@@ -95,6 +108,17 @@ if [[ "$R" == "401" || "$R" == "403" ]]; then
   echo "   OK — route is live (auth-gated)."
 else
   echo "   WARNING — expected 401/403. 404 means the route didn't deploy. Check logs."
+fi
+echo ""
+
+echo ">> Step 3c: S4 route present — GET /api/v1/dealership/inventory/1/video-photos"
+echo "   (expect 401/403 unauthenticated, NOT 404)"
+V=$(curl -s -o /dev/null -w "%{http_code}" https://api.dealersorbit.com/api/v1/dealership/inventory/1/video-photos || echo "FAIL")
+echo "   HTTP $V"
+if [[ "$V" == "401" || "$V" == "403" ]]; then
+  echo "   OK — make-a-video-from-inventory route is live (auth-gated)."
+else
+  echo "   WARNING — expected 401/403. 404 means the S4 route didn't deploy. Check logs."
 fi
 echo ""
 

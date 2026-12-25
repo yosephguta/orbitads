@@ -763,8 +763,56 @@ async def create_job(
     current_user: Annotated[User, Depends(get_current_user)],
     session: Annotated[AsyncSession, Depends(get_session)],
 ):
-    """Create a new ad generation job. Returns immediately — poll GET /jobs/{id} for progress."""
-    if not payload.vin and not payload.listing_url:
+    """Create a new ad generation job. Returns immediately — poll GET /jobs/{id} for progress.
+
+    Phase 2 (S4): a job can be made FROM a dealership-inventory car. When
+    `inventory_id` is passed, VIN / price (the approved advertised price) / listing
+    URL are filled from that row and a sold car is rejected (422 CAR_SOLD). Otherwise
+    the job is auto-linked to an active inventory car by (dealership_id, VIN) if one
+    exists — so existing extension jobs get the link with no client change.
+    """
+    # ── Resolve the linked inventory car (phase 2 S4) ─────────────
+    from app.models.dealership_inventory import DealershipInventory
+
+    eff_vin = payload.vin
+    eff_price = payload.price
+    eff_listing_url = payload.listing_url
+    inventory_id = None
+
+    if payload.inventory_id is not None:
+        # Explicit "make a video from this inventory car": the row is authoritative.
+        inv = await session.get(DealershipInventory, payload.inventory_id)
+        if not inv or current_user.dealership_id is None \
+                or inv.dealership_id != current_user.dealership_id:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Inventory item not found.",
+            )
+        if inv.status != "active":
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail={"code": "CAR_SOLD"},
+            )
+        inventory_id = inv.id
+        eff_vin = inv.vin or eff_vin
+        if inv.price is not None:
+            eff_price = f"${inv.price:,}"  # the approved advertised price
+        if inv.listing_url:
+            eff_listing_url = inv.listing_url
+    elif payload.vin and current_user.dealership_id is not None:
+        # Auto-link an extension job to its inventory car by (dealership_id, VIN).
+        vin_up = payload.vin.strip().upper()
+        matched = (await session.exec(
+            select(DealershipInventory).where(
+                DealershipInventory.dealership_id == current_user.dealership_id,
+                DealershipInventory.vin == vin_up,
+                DealershipInventory.status == "active",
+            )
+        )).first()
+        if matched:
+            inventory_id = matched.id
+
+    if not eff_vin and not eff_listing_url:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="Please provide either a VIN or a listing URL.",
@@ -810,11 +858,12 @@ async def create_job(
 
     job = Job(
         user_id=current_user.id,
-        vin=payload.vin,
-        listing_url=payload.listing_url,
+        vin=eff_vin,
+        listing_url=eff_listing_url,
+        inventory_id=inventory_id,
         theme=payload.theme,
         custom_script=payload.custom_script or None,
-        price=payload.price or None,
+        price=eff_price or None,
         video_type=payload.video_type,
         outro_video_id=payload.outro_video_id,
         photos_s3_keys=payload.photos_s3_keys,

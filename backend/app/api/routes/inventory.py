@@ -41,6 +41,11 @@ from app.services.activity_log import log_activity
 from app.services.alternatives import find_alternatives
 from app.services.body_style import normalize_body_style
 from app.services.config_access import _bare_domain, get_config_access
+from app.services.photo_classifier import (
+    classify_photos_batch,
+    lead_with_hero,
+    sort_into_walkaround,
+)
 from app.services.vin_decoder import decode_vin
 
 router = APIRouter(prefix="/dealership/inventory", tags=["dealership-inventory"])
@@ -553,3 +558,81 @@ async def get_alternatives(
         inventory_id=row.id, meta={"result_count": len(items)},
     )
     return {"items": items, "reason": None}
+
+
+# ── GET /{id}/video-photos ─────────────────────────────────────
+# Classify this car's photos (cached), order them walkaround-style, and return a
+# recommended set + the full usable set for the app's "make a video" screen
+# (phase 2 S4). The grouping/caps mirror the extension review flow + /photos/classify:
+#   exterior leads with the hero (front 3/4); interior = dashboard/seats/cargo/
+#   sunroof; additional = interior_detail + exterior_detail; junk → other (dropped
+#   from recommended/all). recommended = exterior→interior→additional capped at 20.
+# A sold car is rejected (422 CAR_SOLD) — you can't make a video from a sold car.
+_EXTERIOR_LABELS = {
+    "exterior_front", "exterior_front_right", "exterior_right",
+    "exterior_rear_right", "exterior_rear", "exterior_rear_left",
+    "exterior_left", "exterior_front_left",
+}
+_INTERIOR_LABELS = {"interior_dashboard", "interior_seats", "interior_cargo", "interior_sunroof"}
+_ADDITIONAL_LABELS = {"interior_detail", "exterior_detail"}
+RECOMMENDED_MAX = 20
+
+
+@router.get("/{inventory_id}/video-photos")
+async def get_video_photos(
+    inventory_id: int,
+    current_user=Depends(require_dealership_member),
+    session: AsyncSession = Depends(get_session),
+):
+    row = await session.get(DealershipInventory, inventory_id)
+    if not row or row.dealership_id != current_user.dealership_id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Inventory item not found.",
+        )
+    if row.status != "active":
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={"code": "CAR_SOLD"},
+        )
+
+    try:
+        photos = json.loads(row.photo_urls) if row.photo_urls else []
+    except (ValueError, TypeError):
+        photos = []
+    photos = [p for p in photos if isinstance(p, str) and p.strip()]
+    if not photos:
+        return {"recommended": [], "all": [], "groups": {
+            "exterior": [], "interior": [], "additional": [], "other": []},
+            "classified": []}
+
+    classified = await classify_photos_batch(
+        photo_urls=photos, max_photos=30, concurrency=3, user_id=current_user.id,
+    )
+    sorted_photos = sort_into_walkaround(classified)
+
+    exterior = [p["url"] for p in
+                lead_with_hero([p for p in sorted_photos if p["label"] in _EXTERIOR_LABELS])]
+    interior = [p["url"] for p in sorted_photos if p["label"] in _INTERIOR_LABELS]
+    additional = [p["url"] for p in sorted_photos if p["label"] in _ADDITIONAL_LABELS]
+    other = [p["url"] for p in sorted_photos if p["label"] == "other"]
+
+    # Usable photos in review order; recommended = the first 20 (exterior → interior
+    # → additional), the default selection the pipeline will cap further by duration.
+    all_usable = exterior + interior + additional
+    recommended = all_usable[:RECOMMENDED_MAX]
+
+    await log_activity(
+        current_user, "video_photos_requested",
+        inventory_id=row.id,
+        meta={"usable": len(all_usable), "recommended": len(recommended)},
+    )
+    return {
+        "recommended": recommended,
+        "all": all_usable,
+        "groups": {
+            "exterior": exterior, "interior": interior,
+            "additional": additional, "other": other,
+        },
+        "classified": classified,
+    }

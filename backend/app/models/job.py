@@ -39,6 +39,10 @@ class Job(SQLModel, table=True):
     voice_s3_key: Optional[str] = Field(default=None, max_length=512)
     car_photo_urls: Optional[str] = Field(default=None, sa_column=Column(Text))
     price: Optional[str] = Field(default=None, max_length=50)
+    # The dealership-inventory car this video is for (phase 2 S4). Set at POST /jobs
+    # when the caller passes inventory_id, or auto-matched by (dealership_id, VIN) for
+    # a dealership member's extension job. Old jobs stay NULL; not part of the pipeline.
+    inventory_id: Optional[int] = Field(default=None, foreign_key="dealership_inventory.id")
     language: Optional[str] = Field(default='en', max_length=10)
     # Video orientation — vertical 9:16 (default) | horizontal 16:9. Set at
     # POST /jobs from the user's setting (NOT part of JobCreate), so old
@@ -80,6 +84,10 @@ class JobCreate(SQLModel):
     custom_script: Optional[str] = None
     price: Optional[str] = None
     language: Optional[str] = 'en'
+    # Additive (phase 2 S4): when set, the backend fills VIN / price / listing URL
+    # from this dealership-inventory car and rejects a sold car (422 CAR_SOLD). Old
+    # extensions never send it — their jobs are instead auto-linked by VIN.
+    inventory_id: Optional[int] = None
 
 
 class JobRead(SQLModel):
@@ -90,6 +98,8 @@ class JobRead(SQLModel):
     video_type: str
     outro_video_id: Optional[int]
     vin: Optional[str]
+    # Additive (phase 2 S4): the linked inventory car, or null. Old clients ignore it.
+    inventory_id: Optional[int] = None
     vehicle_data: Optional[str]
     generated_script: Optional[str]
     final_video_url: Optional[str]
