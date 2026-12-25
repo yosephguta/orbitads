@@ -161,6 +161,13 @@ async def _enrich_dealership(
         "platform_id": dealership.platform_id,
         "website_url": dealership.website_url,
         "created_at": dealership.created_at,
+        # Phase 2 inventory read fields (additive) — back the dashboard inventory
+        # freshness line, the "pricing not approved" banner, and the window-sticker
+        # config form's prefill. All columns exist from the phase-2 S1 migration.
+        "inventory_updated_at": dealership.inventory_updated_at,
+        "window_sticker_url_template": dealership.window_sticker_url_template,
+        "window_sticker_condition": dealership.window_sticker_condition,
+        "pricing_approved": bool(dealership.pricing_approved),
         "manager": (
             {
                 "id": manager.id,

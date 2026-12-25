@@ -14,6 +14,7 @@ from app.services.weekly_report import (
     format_manager_report_email,
     render_practice_section,
     render_shares_section,
+    render_inventory_section,
 )
 from app.services import dealership_insights as insights
 from app.services import practice_stats
@@ -170,6 +171,9 @@ async def send_dealership_weekly_report(
         session, dealership, staff, week_start, week_end
     )
 
+    # ── Phase 2: inventory freshness line (updated date + stale >3d warning) ──
+    inventory_html = render_inventory_section(dealership.inventory_updated_at)
+
     html = format_manager_report_email(
         manager     = manager,
         dealership  = dealership,
@@ -177,6 +181,7 @@ async def send_dealership_weekly_report(
         week_start  = week_start,
         practice_section_html = practice_html,
         shares_section_html   = shares_html,
+        inventory_section_html = inventory_html,
     )
 
     try:

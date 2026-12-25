@@ -185,6 +185,7 @@ def format_manager_report_email(
     week_start:  datetime,
     practice_section_html: str = "",
     shares_section_html:   str = "",
+    inventory_section_html: str = "",
 ) -> str:
     week_str = week_start.strftime('%B %d, %Y')
 
@@ -256,6 +257,7 @@ def format_manager_report_email(
         {leaderboard_rows}
       </tbody>
     </table>
+    {inventory_section_html}
     {practice_section_html}
     {shares_section_html}
 
@@ -265,6 +267,49 @@ def format_manager_report_email(
     </p>
   </div>
 </div>
+'''
+
+
+# ── Phase 2: inventory freshness line ─────────────────────────────────────────
+INVENTORY_STALE_DAYS = 3
+
+
+def render_inventory_section(inventory_updated_at, now: Optional[datetime] = None) -> str:
+    """One-line "Inventory updated <date>" for the manager report, with a stale
+    warning when it's more than INVENTORY_STALE_DAYS old. Pure HTML builder.
+
+    inventory_updated_at: the dealership's last complete-import time (naive UTC) or
+    None if it has never been scanned/imported. Datetimes are stripped of tzinfo
+    before any math (bug #54) — the column is naive in dev but defensively handled."""
+    if inventory_updated_at is None:
+        return '''
+    <h3 style="color:#374151;margin:24px 0 12px">🚗 Inventory</h3>
+    <p style="font-size:13px;color:#6b7280;margin:0">No inventory on file yet. Run a scan
+    from the DealersOrbit extension on your inventory page, or upload a CSV from the dashboard.</p>
+'''
+    when = inventory_updated_at
+    if getattr(when, "tzinfo", None) is not None:
+        when = when.replace(tzinfo=None)
+    if now is None:
+        now = datetime.utcnow()
+    if getattr(now, "tzinfo", None) is not None:
+        now = now.replace(tzinfo=None)
+
+    date_str = when.strftime('%b %d, %Y')
+    age_days = (now - when).days
+    stale = age_days > INVENTORY_STALE_DAYS
+
+    warn = ""
+    if stale:
+        warn = (
+            f"<p style='margin:8px 0 0;font-size:13px;color:#ea580c'>"
+            f"⚠️ Your inventory was last updated {age_days} days ago. Run a scan from the "
+            f"DealersOrbit extension on your inventory page, or upload a CSV.</p>"
+        )
+    return f'''
+    <h3 style="color:#374151;margin:24px 0 12px">🚗 Inventory</h3>
+    <p style="font-size:13px;color:#6b7280;margin:0">Inventory updated <strong>{date_str}</strong>.</p>
+    {warn}
 '''
 
 

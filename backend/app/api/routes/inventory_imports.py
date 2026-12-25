@@ -37,6 +37,7 @@ from app.models.dealership_inventory import DealershipInventory
 from app.models.inventory_csv_mapping import InventoryCsvMapping
 from app.models.inventory_import import InventoryImport
 from app.models.price_label_rule import DealershipPriceLabelRule
+from app.models.user import User
 from app.services import inventory_import as imp
 from app.services.config_access import _bare_domain, get_config_access
 
@@ -242,22 +243,78 @@ async def h_confirm_sold(session, dealership, actor_id, import_id, mark_sold) ->
     return {"import_id": rec.id, "status": res["status"], "marked_sold": res["marked_sold"]}
 
 
+def _user_label(u) -> Optional[str]:
+    if u is None:
+        return None
+    return u.full_name or u.email
+
+
 async def h_import_history(session, dealership, limit=50) -> dict:
     rows = (await session.exec(
         select(InventoryImport).where(
             InventoryImport.dealership_id == dealership.id
         ).order_by(InventoryImport.started_at.desc()).limit(min(max(limit, 1), 100))
     )).all()
-    items = [{
-        "id": r.id, "source": r.source, "started_by": r.started_by,
-        "started_at": r.started_at.isoformat() if r.started_at else None,
-        "finished_at": r.finished_at.isoformat() if r.finished_at else None,
-        "complete": r.complete, "status": r.status,
-        "received": r.received, "created": r.created, "updated": r.updated,
-        "reactivated": r.reactivated, "skipped": r.skipped, "missing": r.missing,
-        "confirmed_by": r.confirmed_by,
-        "confirmed_at": r.confirmed_at.isoformat() if r.confirmed_at else None,
-    } for r in rows]
+
+    # Resolve "who" (started_by / confirmed_by) to names in one batched lookup.
+    user_ids = {r.started_by for r in rows if r.started_by} | \
+               {r.confirmed_by for r in rows if r.confirmed_by}
+    users = {}
+    if user_ids:
+        for u in (await session.exec(
+            select(User).where(User.id.in_(user_ids))
+        )).all():
+            users[u.id] = u
+
+    # For any awaiting-confirmation import, resolve its missing cars so the dashboard
+    # can render the same Yes/No sold step as the extension/CSV flow does in-session.
+    missing_by_import = {}
+    all_missing_ids = set()
+    awaiting = [r for r in rows if r.status == "awaiting_confirmation" and r.missing_ids_json]
+    for r in awaiting:
+        try:
+            ids = json.loads(r.missing_ids_json) or []
+        except (ValueError, TypeError):
+            ids = []
+        missing_by_import[r.id] = ids
+        all_missing_ids.update(ids)
+    cars_by_id = {}
+    if all_missing_ids:
+        for c in (await session.exec(
+            select(DealershipInventory).where(
+                DealershipInventory.id.in_(all_missing_ids)
+            )
+        )).all():
+            cars_by_id[c.id] = c
+
+    items = []
+    for r in rows:
+        item = {
+            "id": r.id, "source": r.source, "started_by": r.started_by,
+            "started_by_name": _user_label(users.get(r.started_by)),
+            "started_at": r.started_at.isoformat() if r.started_at else None,
+            "finished_at": r.finished_at.isoformat() if r.finished_at else None,
+            "complete": r.complete, "status": r.status,
+            "received": r.received, "created": r.created, "updated": r.updated,
+            "reactivated": r.reactivated, "skipped": r.skipped, "missing": r.missing,
+            "confirmed_by": r.confirmed_by,
+            "confirmed_by_name": _user_label(users.get(r.confirmed_by)),
+            "confirmed_at": r.confirmed_at.isoformat() if r.confirmed_at else None,
+        }
+        if r.status == "awaiting_confirmation":
+            missing_cars = []
+            for cid in missing_by_import.get(r.id, []):
+                c = cars_by_id.get(cid)
+                if c:
+                    missing_cars.append({
+                        "id": c.id, "year": c.year, "make": c.make, "model": c.model,
+                        "trim": c.trim, "stock_number": c.stock_number, "vin": c.vin,
+                    })
+            item["missing_cars"] = missing_cars
+            item["summary_text"] = _summary_text(
+                r.created, r.updated, r.reactivated, r.missing, False
+            )
+        items.append(item)
     return {"items": items}
 
 
