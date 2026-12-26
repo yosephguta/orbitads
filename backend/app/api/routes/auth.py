@@ -497,6 +497,12 @@ async def _build_me_response(
     from app.services.practice_access import resolve_practice_access
     practice = await resolve_practice_access(user, session)
 
+    # Effective app video theme (app phase 3) — the app's main send path uses this so
+    # it never guesses: user.default_video_theme if set, else the rep's most-used
+    # theme from ad_events, else 'family'. Additive; other clients ignore it.
+    from app.services.video_theme import resolve_effective_theme
+    effective_video_theme = await resolve_effective_theme(session, user)
+
     if ent_source == "dealership":
         pass  # inherited active — not blocked
     elif ent_source == "dealership_inactive":
@@ -540,6 +546,7 @@ async def _build_me_response(
         "is_blocked": is_blocked,
         "allowed_config_domains": allowed_config_domains,
         "practice": practice,
+        "effective_video_theme": effective_video_theme,
     }
 
 
@@ -696,6 +703,16 @@ async def update_me(
     if "video_orientation" in updates:
         if updates["video_orientation"] not in ("vertical", "horizontal"):
             current_user.video_orientation = "vertical"
+    # ── App settings (app phase 3) ─────────────────────────────
+    # default_video_theme: must be a standard theme, else clear it (→ app falls back
+    # to the server-computed effective_video_theme). Empty string also clears it.
+    if "default_video_theme" in updates:
+        from app.services.video_theme import STANDARD_THEMES
+        val = (updates["default_video_theme"] or "").strip()
+        current_user.default_video_theme = val if val in STANDARD_THEMES else None
+    if "app_price_display" in updates:
+        if updates["app_price_display"] not in ("full", "msrp_only"):
+            current_user.app_price_display = "full"
     current_user.updated_at = datetime.utcnow()
     session.add(current_user)
     await session.commit()

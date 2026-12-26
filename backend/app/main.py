@@ -51,6 +51,7 @@ from app.models.practice import PracticeSession, PracticeTurn  # noqa — ensure
 from app.models.dealership_activity import DealershipActivityEvent  # noqa — ensures table is created
 from app.models.app_refresh_token import AppRefreshToken  # noqa — ensures table is created
 from app.models.push_device import PushDevice  # noqa — ensures table is created
+from app.models.push_receipt import PushReceipt  # noqa — ensures table is created
 from app.api.routes import auth, jobs, uploads, photos, listings, billing, outros, inventory, shares, share_page
 from app.api.routes import practice, appointment_preps, activity, devices
 from app.api.routes import inventory_imports

@@ -87,6 +87,22 @@ async def _update_job_safe(job_id: int, **kwargs) -> None:
         await session.commit()
 
 
+async def _fail_job(job_id: int, error_message: str, push: bool = True) -> None:
+    """Mark a job FAILED (fresh connection) and fire the once-only failure push
+    (app phase 3). `push=False` for the trial backstops, where a "couldn't be made —
+    tap to try again" alert would be misleading (and the POST /jobs gate already
+    blocks those before the job is created)."""
+    await _update_job_safe(
+        job_id,
+        status=JobStatus.FAILED,
+        error_message=error_message,
+        completed_at=datetime.utcnow(),
+    )
+    if push:
+        from app.services.push import maybe_send_job_push
+        await maybe_send_job_push(job_id, "failed")
+
+
 _PHOTO_FETCH_HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
@@ -180,19 +196,11 @@ async def _run_pipeline(job_id: int, user_id: int):
                     trial_end = trial_end.replace(tzinfo=timezone.utc)
 
                 if now > trial_end:
-                    await _update_job_safe(job_id,
-                        status        = JobStatus.FAILED,
-                        error_message = 'TRIAL_EXPIRED',
-                        completed_at  = datetime.utcnow(),
-                    )
+                    await _fail_job(job_id, 'TRIAL_EXPIRED', push=False)
                     return
 
                 if user.trial_video_count >= 5:
-                    await _update_job_safe(job_id,
-                        status        = JobStatus.FAILED,
-                        error_message = 'TRIAL_VIDEO_LIMIT',
-                        completed_at  = datetime.utcnow(),
-                    )
+                    await _fail_job(job_id, 'TRIAL_VIDEO_LIMIT', push=False)
                     return
 
             user_subscription_status    = user.subscription_status
@@ -233,14 +241,10 @@ async def _run_pipeline(job_id: int, user_id: int):
                 decoded_vin = vehicle_data.get("vin", "").upper()
                 if decoded_vin and decoded_vin != job_vin.upper():
                     print(f"VIN MISMATCH — job.vin={job_vin!r}, decoded={decoded_vin!r}. Failing job.")
-                    await _update_job_safe(job_id,
-                        status=JobStatus.FAILED,
-                        error_message=(
-                            f"VIN mismatch: submitted {job_vin} but NHTSA decoded {decoded_vin}. "
-                            "This vehicle data may have been mixed up during import."
-                        ),
-                        completed_at=datetime.utcnow(),
-                    )
+                    await _fail_job(job_id, (
+                        f"VIN mismatch: submitted {job_vin} but NHTSA decoded {decoded_vin}. "
+                        "This vehicle data may have been mixed up during import."
+                    ))
                     return
 
             await _update_job_safe(job_id, vehicle_data=json.dumps(vehicle_data), progress_pct=30)
@@ -276,11 +280,7 @@ async def _run_pipeline(job_id: int, user_id: int):
                 )
             await _update_job_safe(job_id, generated_script=json.dumps(script), progress_pct=50)
         except Exception as e:
-            await _update_job_safe(job_id,
-                status=JobStatus.FAILED,
-                error_message=f"Script generation failed: {e}",
-                completed_at=datetime.utcnow(),
-            )
+            await _fail_job(job_id, f"Script generation failed: {e}")
             try:
                 async with AsyncSessionLocal() as session:
                     user = await session.get(User, user_id)
@@ -334,11 +334,7 @@ async def _run_pipeline(job_id: int, user_id: int):
             audio_s3_key = audio_key
             await _update_job_safe(job_id, progress_pct=70)
         except Exception as e:
-            await _update_job_safe(job_id,
-                status=JobStatus.FAILED,
-                error_message=f"Voice TTS failed: {e}",
-                completed_at=datetime.utcnow(),
-            )
+            await _fail_job(job_id, f"Voice TTS failed: {e}")
             try:
                 async with AsyncSessionLocal() as session:
                     user = await session.get(User, user_id)
@@ -531,11 +527,7 @@ async def _run_pipeline(job_id: int, user_id: int):
                     await asyncio.to_thread(delete_prefix, f"outputs/{job_id}/photos/")
                 except Exception:
                     pass
-                await _update_job_safe(job_id,
-                    status=JobStatus.FAILED,
-                    error_message=f"Video assembly failed: {e}",
-                    completed_at=datetime.utcnow(),
-                )
+                await _fail_job(job_id, f"Video assembly failed: {e}")
                 try:
                     async with AsyncSessionLocal() as session:
                         user = await session.get(User, user_id)
@@ -583,6 +575,11 @@ async def _run_pipeline(job_id: int, user_id: int):
             completed_at=datetime.utcnow(),
         )
 
+        # "Video ready" push — exactly once across both completion paths (webhook +
+        # this final block both run in prod); the guard in maybe_send_job_push wins.
+        from app.services.push import maybe_send_job_push
+        await maybe_send_job_push(job_id, "ready")
+
         # ── Increment trial video count ───────────────────────
         if user_subscription_status == 'trial':
             async with AsyncSessionLocal() as s:
@@ -601,12 +598,7 @@ async def _run_pipeline(job_id: int, user_id: int):
         msg = f"Unexpected pipeline error: {exc}"
         print(f"[pipeline] outer catch — job_id={job_id}: {msg}")
         try:
-            await _update_job_safe(
-                job_id,
-                status=JobStatus.FAILED,
-                error_message=msg,
-                completed_at=datetime.utcnow(),
-            )
+            await _fail_job(job_id, msg)
         except Exception as mark_err:
             print(f"[pipeline] also failed to mark job FAILED: {mark_err}")
 
@@ -702,22 +694,18 @@ async def _process_shotstack_webhook(payload: dict):
                 completed_at       = datetime.utcnow(),
             )
             print(f"Job {job.id} completed via webhook")
+            # "Video ready" push — exactly once (the pipeline final block also marks
+            # COMPLETED in prod); the guard in maybe_send_job_push wins.
+            from app.services.push import maybe_send_job_push
+            await maybe_send_job_push(job.id, "ready")
 
         except Exception as e:
             print(f"Shotstack webhook: post-render processing failed: {e}")
-            await _update_job_safe(job.id,
-                status        = JobStatus.FAILED,
-                error_message = f"Post-render processing failed: {e}",
-                completed_at  = datetime.utcnow(),
-            )
+            await _fail_job(job.id, f"Post-render processing failed: {e}")
 
     elif status == "failed":
         print(f"Job {job.id} failed via webhook: {error}")
-        await _update_job_safe(job.id,
-            status        = JobStatus.FAILED,
-            error_message = f"Video assembly failed: {error or 'Shotstack render failed'}",
-            completed_at  = datetime.utcnow(),
-        )
+        await _fail_job(job.id, f"Video assembly failed: {error or 'Shotstack render failed'}")
 
 
 def _build_highlights(vd: dict, dealership_name: str) -> list[str]:
@@ -910,6 +898,16 @@ def _to_job_read(job: Job) -> JobRead:
     jr = JobRead.model_validate(job, from_attributes=True)
     jr.video_expired = False
 
+    # Thumbnail for the app's Videos list: the first of the job's photos (the same
+    # ones the video was built from). Cheap, no DB/network (app phase 3).
+    if job.car_photo_urls:
+        try:
+            photos = json.loads(job.car_photo_urls)
+            if photos:
+                jr.thumbnail_url = photos[0]
+        except Exception:
+            pass
+
     key = job.final_video_s3_key
     if not key:
         # Not-yet-complete, photos-only, or a legacy row with no stored key:
@@ -934,6 +932,63 @@ def _to_job_read(job: Job) -> JobRead:
     return jr
 
 
+# ── Per-video share status (app phase 3, additive) ────────────
+async def _attach_share_status(session: AsyncSession, reads: list) -> None:
+    """Populate the additive share-summary fields on the given JobReads with ONE
+    batched shares query + one events query. Jobs with no shares keep the defaults
+    (share_status='not_shared'). Used by the app's Videos list/detail; old clients
+    ignore the fields."""
+    from collections import defaultdict
+    from app.models.video_share import VideoShare, VideoShareEvent
+
+    read_by_id = {r.id: r for r in reads}
+    if not read_by_id:
+        return
+    shares = (
+        await session.exec(
+            select(VideoShare)
+            .where(VideoShare.job_id.in_(list(read_by_id.keys())))
+            .order_by(VideoShare.created_at.asc())
+        )
+    ).all()
+    if not shares:
+        return
+
+    events = (
+        await session.exec(
+            select(VideoShareEvent).where(
+                VideoShareEvent.share_id.in_([s.id for s in shares])
+            )
+        )
+    ).all()
+    watches: dict = defaultdict(int)
+    opens: dict = defaultdict(int)
+    for e in events:
+        if e.event_type == "watched":
+            watches[e.share_id] += 1
+        elif e.event_type == "opened":
+            opens[e.share_id] += 1
+
+    by_job: dict = defaultdict(list)
+    for s in shares:
+        by_job[s.job_id].append(s)  # created_at ascending (query order)
+
+    for job_id, job_shares in by_job.items():
+        r = read_by_id.get(job_id)
+        if r is None:
+            continue
+        total_w = sum(watches[s.id] for s in job_shares)
+        total_o = sum(opens[s.id] for s in job_shares)
+        latest = job_shares[-1]  # most-recent share = who it was last sent to
+        r.share_watch_count = total_w
+        r.share_open_count = total_o
+        r.share_customer_name = latest.customer_name
+        r.last_shared_at = latest.created_at
+        r.share_status = (
+            "watched" if total_w > 0 else ("opened" if total_o > 0 else "not_opened")
+        )
+
+
 # ── Get single job ────────────────────────────────────────────
 @router.get("/{job_id}", response_model=JobRead)
 async def get_job(
@@ -947,7 +1002,9 @@ async def get_job(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found.")
     if job.user_id != current_user.id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied.")
-    return _to_job_read(job)
+    jr = _to_job_read(job)
+    await _attach_share_status(session, [jr])
+    return jr
 
 
 # ── List jobs ─────────────────────────────────────────────────
@@ -966,4 +1023,6 @@ async def list_jobs(
         .limit(limit)
         .offset(offset)
     )
-    return [_to_job_read(job) for job in result.all()]
+    reads = [_to_job_read(job) for job in result.all()]
+    await _attach_share_status(session, reads)
+    return reads

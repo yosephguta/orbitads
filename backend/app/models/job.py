@@ -71,6 +71,12 @@ class Job(SQLModel, table=True):
     updated_at: datetime = Field(default_factory=datetime.utcnow)
     completed_at: Optional[datetime] = Field(default=None)
 
+    # Once-guard for the mobile "video ready / video couldn't be made" push (app
+    # phase 3). Claimed atomically (UPDATE … WHERE ready_push_sent_at IS NULL) so the
+    # push fires exactly once even though a job reaches a terminal state via more than
+    # one code path (webhook + pipeline final block). Old jobs stay NULL. Naive UTC.
+    ready_push_sent_at: Optional[datetime] = Field(default=None)
+
 
 class JobCreate(SQLModel):
     vin: Optional[str] = None
@@ -106,6 +112,18 @@ class JobRead(SQLModel):
     # Additive (step 3): true when the final video has been deleted by the 90-day
     # S3 lifecycle, so final_video_url is null. Old extensions ignore it.
     video_expired: bool = False
+    # Additive (app phase 3): a thumbnail for the app's Videos list — the first of the
+    # job's car_photo_urls (the same photos the video was built from). None when the
+    # job has no photos. Computed in _to_job_read; old clients ignore it.
+    thumbnail_url: Optional[str] = None
+    # Additive (app phase 3): per-video share status for the app's Videos list,
+    # populated by the job-list/single-job handlers (one batched shares query), not by
+    # _to_job_read. "not_shared" when the rep has never created a share for this job.
+    share_status: str = "not_shared"      # not_shared | not_opened | opened | watched
+    share_customer_name: Optional[str] = None   # the most-recent share's customer
+    share_watch_count: int = 0
+    share_open_count: int = 0
+    last_shared_at: Optional[datetime] = None
     error_message: Optional[str]
     language: Optional[str]
     video_orientation: Optional[str]

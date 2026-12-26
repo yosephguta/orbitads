@@ -79,6 +79,9 @@ class ShareCreateResponse(SQLModel):
     url: str
     customer_name: str
     expires_at: datetime
+    # Additive (app phase 3): the car title, so the app's share sheet can prefill
+    # "Hi {name}, here's a video of the {vehicle_title} …". Old clients ignore it.
+    vehicle_title: Optional[str] = None
 
 
 class ShareRead(SQLModel):

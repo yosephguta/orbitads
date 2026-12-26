@@ -40,6 +40,18 @@ class UserBase(SQLModel):
         sa_column_kwargs={'server_default': 'vertical'},
     )
 
+    # ── Mobile app settings (app phase 3) ─────────────────────
+    # Default theme for videos the rep makes IN THE APP. NULL → the app uses the
+    # server-computed effective_video_theme (most-used from ad_events, else 'family').
+    default_video_theme: Optional[str] = Field(default=None, max_length=50)
+    # How prices are shown in the APP only ('full' = with discounts/rebates, i.e. the
+    # approved advertised price; 'msrp_only' = MSRP). Does NOT affect videos, the
+    # share page, or the text message — those always use the advertised price.
+    app_price_display: str = Field(
+        default='full', max_length=20,
+        sa_column_kwargs={'server_default': 'full'},
+    )
+
     # ── Multi-user / billing fields ───────────────────────────
     dealership_url: Optional[str] = Field(default=None, max_length=500)
     dealership_id: Optional[int] = Field(default=None, foreign_key='dealerships.id')
@@ -129,6 +141,8 @@ class UserRead(SQLModel):
     video_cta_mode: str
     video_cta_custom_text: Optional[str]
     video_orientation: str
+    default_video_theme: Optional[str]
+    app_price_display: str
     dealership_url: Optional[str]
     terms_agreed_at: Optional[datetime]
     trial_video_count: int
@@ -157,6 +171,8 @@ class UserUpdate(SQLModel):
     video_cta_mode: Optional[str] = None
     video_cta_custom_text: Optional[str] = None
     video_orientation: Optional[str] = None
+    default_video_theme: Optional[str] = None
+    app_price_display: Optional[str] = None
     dealership_url: Optional[str] = None
     cars_com_url: Optional[str] = None
     cargurus_url: Optional[str] = None

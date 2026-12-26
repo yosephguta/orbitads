@@ -135,6 +135,7 @@ async def create_share(
         url=_share_url(share.token),
         customer_name=share.customer_name,
         expires_at=share.expires_at,
+        vehicle_title=_vehicle_title(job),
     )
 
 

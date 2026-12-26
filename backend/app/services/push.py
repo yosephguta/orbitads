@@ -19,10 +19,12 @@ Expo docs (Dec 2026):
 
 NOTE (Python 3.9): Optional[...]/List[...]/Dict[...] — never `X | None` (#46).
 """
+import json
 from datetime import datetime
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import httpx
+import sqlalchemy as sa
 from sqlmodel import select
 
 from app.core.config import get_settings
@@ -47,6 +49,17 @@ async def _disable_token(session, token: str) -> None:
         session.add(row)
         await session.commit()
         print(f"[push] disabled DeviceNotRegistered token …{token[-8:]}")
+
+
+async def _mark_receipt_checked(session, ticket_id: str) -> None:
+    """Mark a persisted PushReceipt resolved so the recheck cron skips it."""
+    from app.models.push_receipt import PushReceipt
+    await session.exec(
+        sa.update(PushReceipt)
+        .where(PushReceipt.ticket_id == ticket_id, PushReceipt.checked_at.is_(None))
+        .values(checked_at=datetime.utcnow())
+    )
+    await session.commit()
 
 
 async def disable_push_token(session, token: str) -> None:
@@ -160,10 +173,24 @@ async def send_push(
                         session.add(by_token[tok])
                     await session.commit()
 
+                # Persist the ok tickets so the 15-min recheck cron
+                # (app/services/push_receipts.py) can re-poll the ones that aren't
+                # resolved immediately below (Expo keeps receipts ~24h). Best-effort.
+                from app.models.push_receipt import PushReceipt
+                for tid in ticket_ids_ok:
+                    session.add(PushReceipt(
+                        ticket_id=tid, expo_push_token=ticket_owner.get(tid, ""),
+                    ))
+                try:
+                    await session.commit()
+                except Exception as e:  # noqa: BLE001 — unique clash etc.; non-fatal
+                    await session.rollback()
+                    print(f"[push] receipt persist failed: {e}")
+
                 # Best-effort receipt check (immediate). Receipts may not be ready
-                # yet — missing ids are simply ignored; any DeviceNotRegistered that
-                # IS back gets its token disabled now. A later phase-3 cron can re-run
-                # getReceipts using the same handling for the slow cases.
+                # yet — missing ids are simply ignored (the cron re-polls them); any
+                # DeviceNotRegistered that IS back gets its token disabled now. A
+                # resolved receipt is marked checked so the cron skips it.
                 if ticket_ids_ok:
                     try:
                         for id_batch in _chunk(ticket_ids_ok, 1000):
@@ -177,6 +204,7 @@ async def send_push(
                                         tok = ticket_owner.get(tid)
                                         if tok:
                                             await _disable_token(session, tok)
+                                await _mark_receipt_checked(session, tid)
                     except Exception as e:  # noqa: BLE001
                         print(f"[push] receipt check failed: {e}")
 
@@ -188,3 +216,79 @@ async def send_push(
         print(f"[push] send_push failed: {e}")
 
     return results
+
+
+# ── Job terminal-state push (app phase 3: "video ready" / "video failed") ──────
+def _job_car_title(job) -> str:
+    """Best-effort "2026 Kia K4 EX" from the job's decoded vehicle_data; a generic
+    fallback otherwise. Mirrors shares._vehicle_title (kept local to avoid a route
+    import cycle)."""
+    vd = {}
+    try:
+        if getattr(job, "vehicle_data", None):
+            vd = json.loads(job.vehicle_data) or {}
+    except Exception:
+        vd = {}
+    parts = [
+        str(vd.get("year") or "").strip(),
+        (vd.get("make") or "").title().strip(),
+        (vd.get("model") or "").strip(),
+        (vd.get("trim") or "").strip(),
+    ]
+    return " ".join(p for p in parts if p).strip() or "your vehicle"
+
+
+def _job_push_text(job, kind: str) -> Tuple[str, str]:
+    """(title, body) for the terminal push. `kind` ∈ {'ready','failed'}.
+
+    The customer isn't known at job-completion time (the share is created afterwards),
+    so the ready text can't name them — it says "Tap to send it."
+    """
+    car = _job_car_title(job)
+    if kind == "failed":
+        return ("Video couldn't be made",
+                "Your video couldn't be made. Tap to try again.")
+    return ("Video ready", f"Your video for the {car} is ready. Tap to send it.")
+
+
+async def maybe_send_job_push(job_id: int, kind: str) -> bool:
+    """
+    Send the mobile "video ready" / "video couldn't be made" push EXACTLY ONCE per
+    job (app phase 3). A job reaches a terminal state via more than one code path
+    (the Shotstack webhook AND the pipeline's final block both run in prod), so this
+    atomically claims `jobs.ready_push_sent_at` (NULL → now) and only the winning
+    call sends. `kind` is decided by the call site (the status it just wrote).
+
+    Returns True if this call sent the push, False if another path already did (or on
+    any error). NEVER raises into the pipeline/webhook.
+    """
+    try:
+        from app.core.database import AsyncSessionLocal
+        from app.models.job import Job
+
+        async with AsyncSessionLocal() as session:
+            # Atomic once-guard: only the first terminal path flips NULL → now.
+            res = await session.exec(
+                sa.update(Job)
+                .where(Job.id == job_id, Job.ready_push_sent_at.is_(None))
+                .values(ready_push_sent_at=datetime.utcnow())
+            )
+            await session.commit()
+            if (res.rowcount or 0) == 0:
+                return False  # already sent by another path
+
+            job = await session.get(Job, job_id)
+            if not job:
+                return False
+            user_id = job.user_id
+            title, body = _job_push_text(job, kind)
+            data = {
+                "type": "video_failed" if kind == "failed" else "video_ready",
+                "job_id": job_id,
+            }
+
+        await send_push([user_id], title, body, data)
+        return True
+    except Exception as e:  # noqa: BLE001
+        print(f"[push] maybe_send_job_push failed job={job_id} kind={kind}: {e}")
+        return False
