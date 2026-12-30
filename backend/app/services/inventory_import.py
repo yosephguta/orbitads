@@ -147,7 +147,13 @@ def normalize_vehicle(v: dict) -> dict:
             continue
         kind = ln.get("kind")
         kind = kind if kind in PRICE_KINDS else None
-        lines.append({"label": label, "amount": amount, "kind": kind})
+        line = {"label": label, "amount": amount, "kind": kind}
+        # Optional grey detail line (e.g. a rebate's "$750 cash back on select …"),
+        # captured by the scan from the DDC incentives map (item 2, 2026-12-29).
+        detail = ln.get("detail")
+        if detail is not None and str(detail).strip():
+            line["detail"] = str(detail).strip()[:200]
+        lines.append(line)
 
     photos = v.get("photo_urls")
     photos_list = photos if isinstance(photos, list) and photos else None
@@ -270,7 +276,10 @@ def map_price_lines(
             had_unknown = True
 
         amount = ln.get("amount")
-        mapped.append({"label": ln["label"], "amount": amount, "kind": kind})
+        mapped_line = {"label": ln["label"], "amount": amount, "kind": kind}
+        if ln.get("detail"):
+            mapped_line["detail"] = ln["detail"]
+        mapped.append(mapped_line)
 
         if kind == "msrp" and msrp is None and amount is not None:
             msrp = abs(amount)
@@ -641,8 +650,10 @@ async def query_inventory(
 
     status_param ∈ 'active' | 'sold' | 'all' | None(default). The default shows
     active cars PLUS cars sold within the last 60 days; an EXACT stock#/VIN match
-    always includes older sold cars too. Ranking: exact stock# (0) → VIN full/≥6
-    suffix (1) → keyword ILIKE across year/make/model/trim, every term required (2).
+    always includes older sold cars too. Ranking: exact stock# (0) → stock# prefix
+    (1) → VIN full/≥6 suffix (2) → keyword ILIKE across year/make/model/trim, every
+    term required (3) → stock# substring anywhere (4). The stock prefix/substring
+    matchers let a rep find "K70156A" by typing "K70" as they go (item 7, 2026-12-29).
     """
     limit = min(max(limit, 1), 100)
     offset = max(offset, 0)
@@ -664,15 +675,29 @@ async def query_inventory(
         matchers = []
         rank_whens = []
 
-        stock_match = func.upper(func.coalesce(DealershipInventory.stock_number, "")) == qup
+        stock_col = func.upper(func.coalesce(DealershipInventory.stock_number, ""))
+        # Escape LIKE wildcards in the user's text so a literal %/_ can't widen the match.
+        qlike = qup.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+        stock_match = stock_col == qup
         matchers.append(stock_match)
         rank_whens.append((stock_match, 0))
+
+        # Partial stock#: a rep types "K70" to find K70156A / K70665 as they go. Only
+        # for queries of 2+ chars (a 1-char query would match nearly everything).
+        stock_prefix = None
+        stock_substr = None
+        if len(qup) >= 2:
+            stock_prefix = stock_col.like(f"{qlike}%", escape="\\")
+            stock_substr = stock_col.like(f"%{qlike}%", escape="\\")
+            matchers.append(stock_substr)       # substring covers prefix for the filter
+            rank_whens.append((stock_prefix, 1))  # ranked ABOVE vin/keyword (checked first)
 
         vin_match = None
         if re.match(r"^[A-HJ-NPR-Z0-9]+$", qup) and len(qup) >= 6:
             vin_match = func.upper(DealershipInventory.vin).like(f"%{qup}")
             matchers.append(vin_match)
-            rank_whens.append((vin_match, 1))
+            rank_whens.append((vin_match, 2))
 
         terms = qs.split()
         if terms:
@@ -685,10 +710,14 @@ async def query_inventory(
             )
             kw_match = and_(*[haystack.ilike(f"%{t}%") for t in terms])
             matchers.append(kw_match)
-            rank_whens.append((kw_match, 2))
+            rank_whens.append((kw_match, 3))
+
+        # A stock substring that isn't a prefix ranks last (e.g. "70156" → K70156A).
+        if stock_substr is not None:
+            rank_whens.append((stock_substr, 4))
 
         filters.append(or_(*matchers))
-        rank_expr = case(*rank_whens, else_=3)
+        rank_expr = case(*rank_whens, else_=5)
         # An exact stock#/VIN match bypasses the sold-recency window.
         exact_id_match = stock_match if vin_match is None else or_(stock_match, vin_match)
 

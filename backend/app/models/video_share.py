@@ -67,6 +67,40 @@ class VideoShareEvent(SQLModel, table=True):
     ip_hash:    Optional[str] = Field(default=None, max_length=64)
 
 
+class PendingOpenedPush(SQLModel, table=True):
+    """
+    A held "opened" push for a share view (item 3, 2026-12-29).
+
+    When a customer OPENS a share link but hasn't watched yet, we do NOT push
+    immediately — we insert a row here with due_at = created + 90s and let the
+    1-minute cron (app/services/share_push_cron.py) send it, and only if that
+    viewer still hasn't watched by then. A `watched` event pushes at once and marks
+    any matching pending row resolved, so the rep gets exactly ONE alert per view.
+    The hold is a DB row (not an in-process sleep), so it survives a backend restart.
+
+    `resolution`: 'sent' (opened push went out), 'watched' (superseded — the viewer
+    watched, so no opened push), or 'gone' (share/user vanished). All naive UTC (#24).
+    """
+    __tablename__ = 'pending_opened_pushes'
+    __table_args__ = (
+        UniqueConstraint('event_id', name='uq_pending_opened_pushes_event'),
+        Index('ix_pending_opened_pushes_due', 'due_at', 'resolved_at'),
+    )
+
+    id:          Optional[int] = Field(default=None, primary_key=True)
+    share_id:    int           = Field(foreign_key='video_shares.id')
+    event_id:    int           = Field(foreign_key='video_share_events.id')
+    user_id:     int           = Field(foreign_key='users.id')
+    viewer_id:   str           = Field(max_length=40)
+    due_at:      datetime
+    created_at:  datetime = Field(
+        default_factory=datetime.utcnow,
+        sa_column_kwargs={'server_default': sa.text('now()')},
+    )
+    resolved_at: Optional[datetime] = Field(default=None)
+    resolution:  Optional[str] = Field(default=None, max_length=10)
+
+
 # ── API read shapes ───────────────────────────────────────────
 class ShareCreate(SQLModel):
     job_id: int

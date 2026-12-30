@@ -87,6 +87,49 @@ async def _update_job_safe(job_id: int, **kwargs) -> None:
         await session.commit()
 
 
+async def _finalize_job(job_id: int) -> str:
+    """
+    Settle the pipeline's terminal state WITHOUT ever overwriting a webhook FAILED,
+    and NEVER mark COMPLETED with no video file (item 8, 2026-12-29).
+
+    In prod a job reaches a terminal state via two paths: the Shotstack webhook and
+    this pipeline's final block. If the webhook reported FAILED while the fallback
+    was still running, the job is already FAILED (no final_video_s3_key) and must
+    stay FAILED — the old unconditional "set COMPLETED" overwrote it, producing a
+    "completed" job with no video.
+
+    Returns:
+      'completed'      — the job has a final video key and is now COMPLETED.
+      'already_failed' — the job was already FAILED (e.g. webhook); left untouched.
+      'no_video'       — the job had no final video key; this fails it (edge case).
+    """
+    from app.core.database import AsyncSessionLocal
+    async with AsyncSessionLocal() as session:
+        job = await session.get(Job, job_id)
+        if not job:
+            return "already_failed"
+        if job.status == JobStatus.FAILED:
+            return "already_failed"
+        if not job.final_video_s3_key:
+            # Neither the webhook nor the fallback produced a video — don't leave the
+            # job stuck or falsely COMPLETED; fail it.
+            job.status = JobStatus.FAILED
+            job.error_message = job.error_message or "Video assembly produced no file."
+            job.completed_at = datetime.utcnow()
+            job.updated_at = datetime.utcnow()
+            session.add(job)
+            await session.commit()
+            return "no_video"
+        job.status = JobStatus.COMPLETED
+        job.progress_pct = 100
+        if job.completed_at is None:
+            job.completed_at = datetime.utcnow()
+        job.updated_at = datetime.utcnow()
+        session.add(job)
+        await session.commit()
+        return "completed"
+
+
 async def _fail_job(job_id: int, error_message: str, push: bool = True) -> None:
     """Mark a job FAILED (fresh connection) and fire the once-only failure push
     (app phase 3). `push=False` for the trial backstops, where a "couldn't be made —
@@ -569,18 +612,24 @@ async def _run_pipeline(job_id: int, user_id: int):
             print(f'Analytics tracking failed (non-fatal): {e}')
 
         # ── Done ─────────────────────────────────────────────
-        await _update_job_safe(job_id,
-            status=JobStatus.COMPLETED,
-            progress_pct=100,
-            completed_at=datetime.utcnow(),
-        )
+        # Settle the terminal state safely: never overwrite a webhook FAILED, and
+        # never mark COMPLETED without a final video key (item 8).
+        outcome = await _finalize_job(job_id)
 
-        # "Video ready" push — exactly once across both completion paths (webhook +
-        # this final block both run in prod); the guard in maybe_send_job_push wins.
+        # Terminal push — exactly once across both completion paths (webhook + this
+        # final block both run in prod); the guard in maybe_send_job_push wins.
         from app.services.push import maybe_send_job_push
-        await maybe_send_job_push(job_id, "ready")
+        if outcome == "completed":
+            await maybe_send_job_push(job_id, "ready")
+        elif outcome == "no_video":
+            # This path just failed the job (no file) — fire the one-and-only failure
+            # push. (The webhook-FAILED case is 'already_failed' and already pushed.)
+            await maybe_send_job_push(job_id, "failed")
+            return
+        else:  # already_failed — webhook already pushed; nothing more to do
+            return
 
-        # ── Increment trial video count ───────────────────────
+        # ── Increment trial video count (only on a real completion) ──
         if user_subscription_status == 'trial':
             async with AsyncSessionLocal() as s:
                 u = await s.get(User, user_id)
